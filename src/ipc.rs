@@ -1,0 +1,476 @@
+//! Local Unix-domain-socket IPC contract (NDJSON) between `cora-sc daemon`, `cora-sc gui`, and `cora-sc ctl`.
+//! On non-Unix targets (Windows), falls back to a loopback TCP listener so the exact same NDJSON protocol works cross-platform.
+
+use crate::brain::BrainDebugSnapshot;
+use crate::config::SafeConfig;
+use crate::fleet::FleetSnapshot;
+use crate::log_parser::{GameEvent, ShipState};
+use crate::pronunciation::PronRule;
+use crate::tts::TtsSynthMetrics;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatEntry {
+    pub timestamp: String,
+    pub sender: String, // "pilot" | "copilot" | "event" | "system" | "error"
+    pub label: String,
+    pub text: String,
+    pub meta: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TtsStatus {
+    pub enabled: bool,
+    pub state: String, // "idle" | "loading" | "ready" | "speaking" | "error"
+    pub detail: String,
+    pub language: String,
+    pub voice: String,
+    pub quantize: bool,
+    pub threads: usize,
+    pub volume: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugLogEntry {
+    pub ts: String,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DebugSnapshot {
+    pub daemon_pid: u32,
+    pub started_at: String,
+    pub socket_path: String,
+    pub connected_clients: usize,
+    pub ipc_rx_count: u64,
+    pub ipc_tx_count: u64,
+    pub parsed_lines: u64,
+    pub matched_events: u64,
+    pub brain: BrainDebugSnapshot,
+    pub last_tts_original: String,
+    pub last_tts_normalized: String,
+    pub last_tts_metrics: Option<TtsSynthMetrics>,
+}
+
+/// Editable configuration fields sent from the Settings tab to the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigPatch {
+    pub pilot_name: String,
+    pub game_log: String,
+    pub copilot_name: String,
+    pub sarcasm_level: u8,
+    pub proactive_enabled: bool,
+    pub proactive_cooldown_secs: u64,
+    pub custom_instructions: String,
+    pub llm_provider: String,
+    /// Only overwrites stored Gemini API key when `Some(non_empty)`.
+    pub new_api_key: Option<String>,
+    pub gemini_models: Vec<String>,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub openai_stt_model: String,
+    /// Only overwrites stored OpenAI/Groq API key when `Some(non_empty)`.
+    pub new_openai_api_key: Option<String>,
+    pub tts_enabled: bool,
+    pub tts_language: String,
+    pub tts_voice: String,
+    pub tts_threads: usize,
+    pub tts_quantize: bool,
+    pub tts_volume: f32,
+    pub radio_beep: bool,
+}
+
+/// Commands sent from a client (GUI or `cora-sc ctl`) to the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ClientCommand {
+    RequestSnapshot,
+    SendText {
+        text: String,
+    },
+    PttStart,
+    PttStop,
+    PttToggle,
+    SpeakTest {
+        text: String,
+    },
+    StopAudio,
+    ClearHistory,
+    ResetSalvage,
+    SetProactive {
+        enabled: bool,
+    },
+    SetTtsEnabled {
+        enabled: bool,
+    },
+    SetTtsVoice {
+        voice: String,
+    },
+    SetTtsModel {
+        language: String,
+    },
+    SetTtsQuantize {
+        enabled: bool,
+    },
+    SetTtsVolume {
+        volume: f32,
+    },
+    FleetScan,
+    FleetAdd {
+        ship: String,
+    },
+    FleetIgnore {
+        ship: String,
+    },
+    PronTest {
+        text: String,
+        speak: bool,
+    },
+    PronAdd {
+        pattern: String,
+        replacement: String,
+        is_regex: bool,
+        case_sensitive: bool,
+    },
+    PronDelete {
+        pattern: String,
+    },
+    UpdateConfig {
+        patch: ConfigPatch,
+    },
+    InjectLogLine {
+        line: String,
+    },
+    TriggerScenario {
+        /// "contract_accepted" | "salvage_burst" | "contract_complete" | "respawn" | "crash" | "session_reset"
+        scenario: String,
+    },
+    ClearDebugLogs,
+    ShutdownDaemon,
+}
+
+/// Events pushed from the daemon to all subscribed clients (NDJSON, one JSON object per line).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    FullSnapshot {
+        state: ShipState,
+        fleet: FleetSnapshot,
+        config: SafeConfig,
+        tts: TtsStatus,
+        chat: Vec<ChatEntry>,
+        user_pron_rules: Vec<PronRule>,
+        builtin_pron_rules: Vec<PronRule>,
+        debug: DebugSnapshot,
+        debug_logs: Vec<DebugLogEntry>,
+        mic_recording: bool,
+    },
+    StateUpdated {
+        state: ShipState,
+    },
+    FleetUpdated {
+        fleet: FleetSnapshot,
+    },
+    ConfigUpdated {
+        config: SafeConfig,
+    },
+    GameEventEmitted {
+        game_event: GameEvent,
+    },
+    ChatEntryAdded {
+        entry: ChatEntry,
+    },
+    ChatCleared,
+    TtsStatusChanged {
+        tts: TtsStatus,
+    },
+    /// Sent ONLY while Push-to-Talk recording is active (~15 Hz) plus one final `recording=false` event on stop.
+    MicLevel {
+        recording: bool,
+        rms: f32,
+    },
+    PronRulesUpdated {
+        user_rules: Vec<PronRule>,
+    },
+    PronTestResult {
+        original: String,
+        normalized: String,
+    },
+    DebugLogAdded {
+        entry: DebugLogEntry,
+    },
+    DebugLogsCleared,
+    DebugMetricsUpdated {
+        debug: DebugSnapshot,
+    },
+    CommandAck {
+        ok: bool,
+        message: String,
+    },
+    DaemonShuttingDown,
+}
+
+#[cfg(unix)]
+pub use unix_transport::{IpcListener, IpcStream, is_daemon_running};
+
+#[cfg(not(unix))]
+pub use tcp_transport::{IpcListener, IpcStream, is_daemon_running};
+
+#[cfg(unix)]
+mod unix_transport {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    pub struct IpcListener {
+        inner: UnixListener,
+        path: std::path::PathBuf,
+    }
+
+    pub struct IpcStream(UnixStream);
+
+    impl IpcListener {
+        pub fn bind(socket_path: &Path) -> Result<Self> {
+            if let Some(parent) = socket_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if socket_path.exists() {
+                if UnixStream::connect(socket_path).is_ok() {
+                    anyhow::bail!(
+                        "Ein Cora-SC-Daemon läuft bereits auf {}",
+                        socket_path.display()
+                    );
+                }
+                let _ = std::fs::remove_file(socket_path);
+            }
+            let listener = UnixListener::bind(socket_path)
+                .with_context(|| format!("Unix-Socket konnte nicht gebunden werden: {}", socket_path.display()))?;
+            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                inner: listener,
+                path: socket_path.to_path_buf(),
+            })
+        }
+
+        pub fn try_accept(&self) -> Result<Option<IpcStream>> {
+            match self.inner.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    Ok(Some(IpcStream(stream)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    impl Drop for IpcListener {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    impl IpcStream {
+        pub fn connect(socket_path: &Path) -> Result<Self> {
+            let stream = UnixStream::connect(socket_path)
+                .with_context(|| format!("Verbindung zu {} fehlgeschlagen", socket_path.display()))?;
+            Ok(Self(stream))
+        }
+
+        pub fn try_clone(&self) -> Result<Self> {
+            Ok(Self(self.0.try_clone()?))
+        }
+
+        pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<()> {
+            self.0.set_read_timeout(dur)?;
+            Ok(())
+        }
+
+        pub fn write_json_line<T: Serialize>(&mut self, msg: &T) -> Result<()> {
+            let mut line = serde_json::to_string(msg)?;
+            line.push('\n');
+            self.0.write_all(line.as_bytes())?;
+            self.0.flush()?;
+            Ok(())
+        }
+
+        pub fn into_line_reader(self) -> BufReader<UnixStream> {
+            BufReader::new(self.0)
+        }
+    }
+
+    pub fn is_daemon_running(socket_path: &Path) -> bool {
+        socket_path.exists() && UnixStream::connect(socket_path).is_ok()
+    }
+}
+
+#[cfg(not(unix))]
+mod tcp_transport {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    const WINDOWS_LOCAL_ADDR: &str = "127.0.0.1:47831";
+
+    pub struct IpcListener(TcpListener);
+    pub struct IpcStream(TcpStream);
+
+    impl IpcListener {
+        pub fn bind(_socket_path: &Path) -> Result<Self> {
+            let listener = TcpListener::bind(WINDOWS_LOCAL_ADDR)
+                .with_context(|| format!("Lokaler IPC-Port {WINDOWS_LOCAL_ADDR} bereits belegt"))?;
+            listener.set_nonblocking(true)?;
+            Ok(Self(listener))
+        }
+
+        pub fn try_accept(&self) -> Result<Option<IpcStream>> {
+            match self.0.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    Ok(Some(IpcStream(stream)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    impl IpcStream {
+        pub fn connect(_socket_path: &Path) -> Result<Self> {
+            let stream = TcpStream::connect(WINDOWS_LOCAL_ADDR)
+                .with_context(|| format!("Verbindung zu {WINDOWS_LOCAL_ADDR} fehlgeschlagen"))?;
+            Ok(Self(stream))
+        }
+
+        pub fn try_clone(&self) -> Result<Self> {
+            Ok(Self(self.0.try_clone()?))
+        }
+
+        pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<()> {
+            self.0.set_read_timeout(dur)?;
+            Ok(())
+        }
+
+        pub fn write_json_line<T: Serialize>(&mut self, msg: &T) -> Result<()> {
+            let mut line = serde_json::to_string(msg)?;
+            line.push('\n');
+            self.0.write_all(line.as_bytes())?;
+            self.0.flush()?;
+            Ok(())
+        }
+
+        pub fn into_line_reader(self) -> BufReader<TcpStream> {
+            BufReader::new(self.0)
+        }
+    }
+
+    pub fn is_daemon_running(_socket_path: &Path) -> bool {
+        TcpStream::connect(WINDOWS_LOCAL_ADDR).is_ok()
+    }
+}
+
+/// Sends a single command and waits for either a `FullSnapshot` or `CommandAck` (used by `cora-sc ctl`).
+pub fn send_one_shot(socket_path: &Path, cmd: &ClientCommand) -> Result<DaemonEvent> {
+    let mut stream = IpcStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let reader_stream = stream.try_clone()?;
+    let mut reader = reader_stream.into_line_reader();
+
+    // First line on connect is always FullSnapshot; if caller asked for RequestSnapshot, return it directly.
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        anyhow::bail!("Daemon hat die Verbindung unerwartet geschlossen.");
+    }
+    let first: DaemonEvent = serde_json::from_str(line.trim())?;
+    if matches!(cmd, ClientCommand::RequestSnapshot) {
+        return Ok(first);
+    }
+
+    stream.write_json_line(cmd)?;
+    for _ in 0..16 {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if let Ok(ev) = serde_json::from_str::<DaemonEvent>(line.trim())
+            && matches!(ev, DaemonEvent::CommandAck { .. } | DaemonEvent::DaemonShuttingDown)
+        {
+            return Ok(ev);
+        }
+    }
+    Ok(DaemonEvent::CommandAck {
+        ok: true,
+        message: "Gesendet".into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_socket_ndjson_roundtrip() {
+        let sock = std::env::temp_dir().join(format!("cora_ipc_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = IpcListener::bind(&sock).unwrap();
+        assert!(is_daemon_running(&sock));
+        // Drain the probe connection created by `is_daemon_running`
+        for _ in 0..20 {
+            if listener.try_accept().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let sock_clone = sock.clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = IpcStream::connect(&sock_clone).unwrap();
+            client
+                .write_json_line(&ClientCommand::PronTest {
+                    text: "SCU".into(),
+                    speak: false,
+                })
+                .unwrap();
+            let mut reader = client.into_line_reader();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<DaemonEvent>(line.trim()).unwrap()
+        });
+
+        // Wait for connection
+        let mut server_stream = None;
+        for _ in 0..50 {
+            if let Some(s) = listener.try_accept().unwrap() {
+                server_stream = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut srv = server_stream.expect("client should connect");
+        let srv_reader = srv.try_clone().unwrap();
+        let mut reader = srv_reader.into_line_reader();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let cmd: ClientCommand = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(cmd, ClientCommand::PronTest { ref text, speak: false } if text == "SCU"));
+
+        srv.write_json_line(&DaemonEvent::PronTestResult {
+            original: "SCU".into(),
+            normalized: "Es-Zeh-Uh".into(),
+        })
+        .unwrap();
+
+        let got = client_handle.join().unwrap();
+        assert!(matches!(got, DaemonEvent::PronTestResult { ref normalized, .. } if normalized == "Es-Zeh-Uh"));
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+    }
+}

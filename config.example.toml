@@ -1,0 +1,57 @@
+# Cora-SC Konfigurationsvorlage (kopiere diese Datei nach config.toml)
+# Persönliche Werte wie API-Keys, Pilot-Name oder Persona gehören ausschließlich in config.toml / .env.
+
+[pilot]
+name = "Commander"
+# Leer lassen für automatische Erkennung (Windows Standardpfad & Linux Wine/LUG-Helper):
+game_log = ""
+
+[copilot]
+name = "ARIA"
+language = "de"
+# Humor-/Sarkasmus-Level von 1 (nüchtern) bis 10 (bissig)
+sarcasm_level = 5
+proactive_enabled = true
+proactive_cooldown_secs = 10
+# Optionale eigene Stil-Anweisung für den System-Prompt:
+custom_instructions = ""
+
+[llm]
+# "auto" (bevorzugt OpenAI/Groq falls konfiguriert, sonst Gemini; automatischer Cross-Fallback!)
+# | "openai" (OpenAI/Groq primär, Gemini Fallback)
+# | "gemini" (Gemini primär, OpenAI/Groq Fallback)
+provider = "auto"
+
+[openai]
+# Kompatibel mit Groq (kostenloser Free-Tier, ~200ms Antworten + Whisper-STT), OpenRouter, Cerebras, OpenAI & lokalem Ollama!
+base_url = "https://api.groq.com/openai/v1"
+# Leer lassen, um GROQ_API_KEY oder OPENAI_API_KEY aus .env / Umgebung zu nutzen (bei lokalem Ollama leer lassen):
+api_key = ""
+model = "llama-3.3-70b-versatile"
+# Whisper-STT-Modell für Push-to-Talk (leer lassen für Gemini-Audio-Fallback):
+stt_model = "whisper-large-v3-turbo"
+
+[gemini]
+# Leer lassen, um GEMINI_API_KEY aus .env oder Umgebungsvariablen zu nutzen:
+api_key = ""
+models = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+]
+
+[tts]
+enabled = true
+# Verfügbare Modelle: german_24l, german, english, french_24l, french, spanish_24l, spanish, italian_24l, italian, portuguese_24l, portuguese, dutch_24l, dutch
+language = "german_24l"
+# Beliebte Stimmen: anna, cosette, estelle, alba, vera, fantine, eponine, azelma, mary, jane, eve, juergen
+voice = "anna"
+threads = 4
+quantize = true
+volume = 1.0
+radio_beep = true
+
+[ipc]
+# Leer = Standard ($XDG_RUNTIME_DIR/cora-sc.sock bzw. /tmp/cora-sc-<uid>.sock)
+socket_path = ""

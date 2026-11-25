@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: x86_64-linux
+            archive_ext: tar.gz
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: x86_64-windows
+            archive_ext: zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static'
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          STAGE="cora-sc-${TAG}-x86_64-linux"
+          mkdir -p "dist/${STAGE}"
+          cp "target/x86_64-unknown-linux-gnu/release/cora-sc" "dist/${STAGE}/cora-sc"
+          chmod +x "dist/${STAGE}/cora-sc"
+          cp config.example.toml .env.example README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+          }
+          $stage = "cora-sc-$tag-x86_64-windows"
+          $stageDir = Join-Path "dist" $stage
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/cora-sc.exe" (Join-Path $stageDir "cora-sc.exe")
+          Copy-Item "config.example.toml", ".env.example", "README.md" $stageDir
+          Compress-Archive -Path $stageDir -DestinationPath (Join-Path "dist" "$stage.zip") -Force
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: cora-sc-${{ matrix.platform }}
+          path: dist/cora-sc-*.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Checksums & GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum cora-sc-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release-assets/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/cora-sc-*
+            release-assets/SHA256SUMS

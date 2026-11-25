@@ -1,0 +1,364 @@
+//! Single-binary CLI entrypoint for `cora-sc`:
+//! - Default (no subcommand): ensures headless daemon is running, then launches native egui GUI
+//! - `cora-sc daemon`: runs the headless daemon directly
+//! - `cora-sc gui`: connects the GUI to a running daemon
+//! - `cora-sc ctl <action>`: one-shot IPC control commands for hotkeys / scripts
+//! - `cora-sc --replay <Game.log>`: offline Star Citizen log replay & telemetry inspection
+//! - `cora-sc --bench-tts`: embedded Kyutai Pocket TTS latency/RTF/level benchmark
+
+mod audio;
+mod brain;
+mod config;
+mod daemon;
+mod fleet;
+mod gui;
+mod ipc;
+mod log_parser;
+mod pronunciation;
+mod tts;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use config::{AppConfig, resolve_base_dir};
+use ipc::{ClientCommand, DaemonEvent};
+use log_parser::GameLogParser;
+use pronunciation::PronunciationDict;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time::{Duration, Instant};
+use tts::PocketEngine;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "cora-sc",
+    version,
+    about = "Read-only Star Citizen AI Co-Pilot (Daemon + native egui Cockpit + embedded Pocket TTS)"
+)]
+struct Cli {
+    /// Override IPC socket path (Unix domain socket)
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Offline replay of a Star Citizen Game.log file (prints all detected events + final telemetry)
+    #[arg(long, value_name = "LOGFILE")]
+    replay: Option<PathBuf>,
+
+    /// Benchmark embedded Kyutai Pocket TTS (TTFA, total time, RTF, audio RMS & peak)
+    #[arg(long)]
+    bench_tts: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start the headless background daemon
+    Daemon,
+    /// Launch the native egui Cockpit GUI (connects to an active daemon)
+    Gui,
+    /// Send a one-shot control command to the running daemon
+    Ctl {
+        #[command(subcommand)]
+        action: CtlAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CtlAction {
+    /// Print daemon, ship telemetry, fleet, TTS & brain status
+    Status,
+    /// Toggle Push-to-Talk microphone recording
+    PttToggle,
+    /// Start Push-to-Talk microphone recording
+    PttStart,
+    /// Stop Push-to-Talk microphone recording and send audio to Gemini
+    PttStop,
+    /// Speak arbitrary text via the daemon's embedded Pocket TTS
+    Say {
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+    /// Immediately abort active TTS audio playback
+    StopAudio,
+    /// Reset the Salvage Anti-Cheat loss counter
+    ResetSalvage,
+    /// Cleanly shut down the running daemon
+    Shutdown,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let base_dir = resolve_base_dir();
+
+    if let Some(logfile) = cli.replay {
+        return run_replay(&logfile);
+    }
+
+    if cli.bench_tts {
+        return run_bench_tts(&base_dir);
+    }
+
+    let cfg = AppConfig::load_from_dir(&base_dir).unwrap_or_default();
+    let socket_path = cfg.resolved_socket_path(cli.socket.as_deref());
+
+    match cli.command {
+        Some(Commands::Daemon) => daemon::run_daemon(base_dir, cli.socket),
+        Some(Commands::Gui) => gui::run_gui(socket_path),
+        Some(Commands::Ctl { action }) => run_ctl(&socket_path, action),
+        None => {
+            ensure_daemon_started(&socket_path)?;
+            gui::run_gui(socket_path)
+        }
+    }
+}
+
+fn ensure_daemon_started(socket_path: &Path) -> Result<()> {
+    if ipc::is_daemon_running(socket_path) {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("Konnte eigenen Binary-Pfad nicht ermitteln")?;
+    Command::new(&exe)
+        .arg("daemon")
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Konnte Daemon-Prozess '{}' nicht starten", exe.display()))?;
+
+    for _ in 0..80 {
+        if ipc::is_daemon_running(socket_path) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    bail!(
+        "Cora-SC Daemon war nach 4 Sekunden nicht auf {} erreichbar. Starte `cora-sc daemon` direkt im Terminal zur Diagnose.",
+        socket_path.display()
+    );
+}
+
+fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
+    let cmd = match action {
+        CtlAction::Status => ClientCommand::RequestSnapshot,
+        CtlAction::PttToggle => ClientCommand::PttToggle,
+        CtlAction::PttStart => ClientCommand::PttStart,
+        CtlAction::PttStop => ClientCommand::PttStop,
+        CtlAction::Say { text } => ClientCommand::SpeakTest {
+            text: text.join(" "),
+        },
+        CtlAction::StopAudio => ClientCommand::StopAudio,
+        CtlAction::ResetSalvage => ClientCommand::ResetSalvage,
+        CtlAction::Shutdown => ClientCommand::ShutdownDaemon,
+    };
+
+    let resp = ipc::send_one_shot(socket_path, &cmd).with_context(|| {
+        format!(
+            "Keine Verbindung zum Cora-SC Daemon auf {}. Läuft `cora-sc daemon`?",
+            socket_path.display()
+        )
+    })?;
+
+    match resp {
+        DaemonEvent::FullSnapshot {
+            state,
+            fleet,
+            config,
+            tts,
+            debug,
+            mic_recording,
+            ..
+        } => {
+            println!("=== Cora-SC Daemon Status ===");
+            println!(
+                "Daemon:   PID {} (seit {}) | Clients: {} | IPC RX/TX: {}/{}",
+                debug.daemon_pid,
+                debug.started_at,
+                debug.connected_clients,
+                debug.ipc_rx_count,
+                debug.ipc_tx_count
+            );
+            println!("Socket:   {}", debug.socket_path);
+            println!(
+                "Game.log: {} ({} Zeilen, {} Events)",
+                config.resolved_game_log, debug.parsed_lines, debug.matched_events
+            );
+            println!(
+                "Co-Pilot: {} (Sarkasmus {}/10, Proaktiv: {}, Provider: {}, OpenAI/Groq: {}, Gemini: {})",
+                config.copilot.name,
+                config.copilot.sarcasm_level,
+                if config.copilot.proactive_enabled {
+                    "an"
+                } else {
+                    "aus"
+                },
+                config.llm_provider,
+                if config.has_openai_api_key {
+                    "bereit"
+                } else {
+                    "kein Key"
+                },
+                if config.has_api_key { "bereit" } else { "kein Key" }
+            );
+            println!(
+                "TTS:      {} [{}] ({} · {} · {} · {}T · {:.0}%) — {}",
+                if tts.enabled { "aktiv" } else { "aus" },
+                tts.state,
+                tts.language,
+                tts.voice,
+                if tts.quantize { "INT8" } else { "FP32" },
+                tts.threads,
+                tts.volume * 100.0,
+                tts.detail
+            );
+            if let Some(m) = debug.last_tts_metrics {
+                println!(
+                    "TTS-Last: TTFA {} ms | Total {} ms | Audio {} ms | RTF {:.2}x",
+                    m.ttfa_ms, m.total_ms, m.audio_ms, m.rtf
+                );
+            }
+            if !debug.brain.last_model.is_empty() {
+                println!(
+                    "Gemini:   {} ({} ms, {} Verlauf-Turns)",
+                    debug.brain.last_model, debug.brain.last_latency_ms, debug.brain.history_turns
+                );
+            }
+            println!(
+                "Mikrofon: {} | Flotte: {} Schiffe (ASOP: {})",
+                if mic_recording {
+                    "AUFNAHME (PTT)"
+                } else {
+                    "bereit"
+                },
+                fleet.entries.len(),
+                fleet
+                    .asop_entitlements
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            );
+            println!();
+            println!("{}", state.to_prompt_context());
+        }
+        DaemonEvent::CommandAck { ok, message } => {
+            if ok {
+                println!("OK: {message}");
+            } else {
+                bail!("FEHLER: {message}");
+            }
+        }
+        DaemonEvent::DaemonShuttingDown => {
+            println!("OK: Daemon fährt sauber herunter.");
+        }
+        other => {
+            println!("Antwort: {other:?}");
+        }
+    }
+
+    Ok(())
+}
+
+fn run_replay(logfile: &Path) -> Result<()> {
+    let file = File::open(logfile)
+        .with_context(|| format!("Logdatei konnte nicht geöffnet werden: {}", logfile.display()))?;
+    let reader = BufReader::new(file);
+    let mut parser = GameLogParser::new();
+
+    println!("=== Cora-SC Log Replay: {} ===", logfile.display());
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(ev) = parser.parse_line(&line) {
+            println!(
+                "[{}] {:<18} (prio={}, proaktiv={:<5}) {}",
+                ev.timestamp, ev.kind, ev.priority, ev.proactive, ev.summary
+            );
+        }
+    }
+
+    println!();
+    println!(
+        "Zusammenfassung: {} Zeilen geparst, {} Events erkannt.",
+        parser.parsed_lines, parser.matched_events
+    );
+    println!();
+    println!("{}", parser.state.to_prompt_context());
+    Ok(())
+}
+
+fn run_bench_tts(base_dir: &Path) -> Result<()> {
+    let cfg = AppConfig::load_from_dir(base_dir)?;
+    let pron = PronunciationDict::new(base_dir.join("pronunciation.toml"));
+
+    println!("=== Cora-SC Pocket TTS Benchmark ===");
+    println!(
+        "Konfiguration: Modell='{}', Stimme='{}', Modus={}, Threads={}",
+        cfg.tts.language,
+        cfg.tts.voice,
+        if cfg.tts.quantize { "INT8" } else { "FP32" },
+        cfg.tts.threads
+    );
+
+    let t_load = Instant::now();
+    let mut engine = PocketEngine::load(&cfg.tts.language, cfg.tts.quantize, cfg.tts.threads)?;
+    let load_ms = t_load.elapsed().as_millis();
+    println!("Modell geladen in {load_ms} ms (Sample-Rate: {} Hz)", engine.sample_rate());
+
+    let t_warm = Instant::now();
+    engine.warmup(&cfg.tts.voice)?;
+    let warm_ms = t_warm.elapsed().as_millis();
+    println!("Warmup ('{}') in {warm_ms} ms", cfg.tts.voice);
+
+    let original = "Deine Drake Vulture hat 14 SCU RMC bei CRU-L4 wegen Salvage-Desync verloren – 42k aUEC futsch, und jetzt ruft die Armistice Zone in 4.10.0.";
+    let normalized = pron.normalize_for_tts(original);
+    println!();
+    println!("Original:     {original}");
+    println!("Normalisiert: {normalized}");
+
+    let stop = AtomicBool::new(false);
+    let mut all_samples: Vec<f32> = Vec::new();
+    let mut on_chunk = |pcm: &[f32]| -> Result<()> {
+        all_samples.extend_from_slice(pcm);
+        Ok(())
+    };
+
+    let metrics = engine.stream_text(&cfg.tts.voice, &normalized, &stop, &mut on_chunk)?;
+
+    let (rms, peak) = if all_samples.is_empty() {
+        (0.0f32, 0.0f32)
+    } else {
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        for &s in &all_samples {
+            sum_sq += (s as f64) * (s as f64);
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        ((sum_sq / all_samples.len() as f64).sqrt() as f32, peak)
+    };
+
+    let rt_mult = if metrics.rtf > 0.0 {
+        1.0 / metrics.rtf
+    } else {
+        0.0
+    };
+
+    println!();
+    println!("=== Ergebnisse ===");
+    println!("TTFA:       {} ms", metrics.ttfa_ms);
+    println!("Total:      {} ms", metrics.total_ms);
+    println!("Audio:      {} ms ({} Samples @ {} Hz)", metrics.audio_ms, all_samples.len(), metrics.sample_rate);
+    println!("RTF:        {:.3} ({:.2}x Echtzeit)", metrics.rtf, rt_mult);
+    println!("Chunks:     {}", metrics.chunks);
+    println!("Pegel:      RMS = {:.4} | Peak = {:.4}", rms, peak);
+
+    Ok(())
+}

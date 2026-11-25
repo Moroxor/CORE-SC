@@ -1,0 +1,4 @@
+# xn picks its int8 SIMD kernels at compile time (the f32 matmuls are dispatched at runtime).
+# x86-64-v3 (AVX2 + FMA: Intel Haswell / AMD Zen onwards) unlocks full INT8 CPU speed.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

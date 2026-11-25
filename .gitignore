@@ -1,0 +1,9 @@
+/target
+/.env
+/config.toml
+/fleet.json
+/pronunciation.toml
+/.venv/
+__pycache__/
+*.pyc
+.DS_Store
