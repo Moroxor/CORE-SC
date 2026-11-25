@@ -1,6 +1,6 @@
 [package]
 name = "cora-sc"
-version = "1.0.0"
+version = "0.1.0-beta"
 edition = "2024"
 description = "Read-only Star Citizen AI Co-Pilot (Daemon + Dumb egui GUI over Unix Socket + embedded Kyutai Pocket TTS)"
 license = "MIT"
