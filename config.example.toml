@@ -1,44 +1,44 @@
-# Cora-SC Konfigurationsvorlage (kopiere diese Datei nach config.toml)
-# Persönliche Werte wie API-Keys, Pilot-Name oder Persona gehören ausschließlich in config.toml / .env.
+# Cora-SC configuration template (copy this file to config.toml)
+# Personal values such as API keys, pilot name, or persona belong strictly in config.toml / .env.
 
 [pilot]
 name = "Commander"
-# Leer lassen für automatische Erkennung (Windows Standardpfad & Linux Wine/LUG-Helper):
+# Leave empty for automatic detection (standard Windows path & Linux Wine/LUG-Helper):
 game_log = ""
 
 [copilot]
 name = "ARIA"
 language = "de"
-# Humor-/Sarkasmus-Level von 1 (nüchtern) bis 10 (bissig)
+# Humor / sarcasm level from 1 (dry/formal) to 10 (sharp)
 sarcasm_level = 5
 proactive_enabled = true
 proactive_cooldown_secs = 10
-# Proaktive Ansage, wenn der Server Salvage-Material verwirft (Anti-Cheat/Desync):
+# Proactive voice alert when the server discards salvage material (Anti-Cheat / Desync):
 salvage_alerts_enabled = true
-# Antwortlänge: "short" (1-2 Sätze, Gefecht) | "normal" (2-5 Sätze, Standard) | "detailed" (4-8 Sätze)
+# Response length: "short" (1-2 sentences, combat) | "normal" (2-5 sentences, default) | "detailed" (4-8 sentences)
 response_length = "normal"
-# Optionaler kompletter eigener System-Prompt für die Persona (leer = eingebauter Standard; Platzhalter: {pilot}, {bot}, {sarcasm}):
+# Optional full override for the base persona system prompt (empty = built-in default; placeholders: {pilot}, {bot}, {sarcasm}):
 system_prompt = ""
-# Optionale eigene Stil-Anweisung für den System-Prompt:
+# Optional extra style instructions appended to the system prompt:
 custom_instructions = ""
 
 [llm]
-# "auto" (bevorzugt OpenAI/Groq falls konfiguriert, sonst Gemini; automatischer Cross-Fallback!)
-# | "openai" (OpenAI/Groq primär, Gemini Fallback)
-# | "gemini" (Gemini primär, OpenAI/Groq Fallback)
+# "auto" (prefers OpenAI/Groq if configured, else Gemini; automatic cross-provider failover!)
+# | "openai" (OpenAI/Groq primary, Gemini fallback)
+# | "gemini" (Gemini primary, OpenAI/Groq fallback)
 provider = "auto"
 
 [openai]
-# Kompatibel mit Groq (kostenloser Free-Tier, ~200ms Antworten + Whisper-STT), OpenRouter, Cerebras, OpenAI & lokalem Ollama!
+# Compatible with Groq (free tier, ~200 ms replies + Whisper STT), OpenRouter, Cerebras, OpenAI & local Ollama!
 base_url = "https://api.groq.com/openai/v1"
-# Leer lassen, um GROQ_API_KEY oder OPENAI_API_KEY aus .env / Umgebung zu nutzen (bei lokalem Ollama leer lassen):
+# Leave empty to load GROQ_API_KEY or OPENAI_API_KEY from .env / environment (leave empty for local Ollama):
 api_key = ""
 model = "llama-3.3-70b-versatile"
-# Whisper-STT-Modell für Push-to-Talk (leer lassen für Gemini-Audio-Fallback):
+# Whisper STT model for Push-to-Talk (leave empty for Gemini audio fallback):
 stt_model = "whisper-large-v3-turbo"
 
 [gemini]
-# Leer lassen, um GEMINI_API_KEY aus .env oder Umgebungsvariablen zu nutzen:
+# Leave empty to load GEMINI_API_KEY from .env or environment variables:
 api_key = ""
 models = [
     "gemini-3.5-flash-lite",
@@ -49,21 +49,21 @@ models = [
 
 [tts]
 enabled = true
-# TTS-Backend: "auto" (Google Cloud TTS falls Key gesetzt, sonst lokal Pocket TTS; automatischer Fallback!)
-# | "google_cloud" (Google Cloud Chirp 3 HD / Neural2, Fallback auf Pocket TTS)
-# | "pocket" (100% lokal auf CPU)
+# TTS backend: "auto" (Google Cloud TTS if key is set, else local Pocket TTS; automatic fallback!)
+# | "google_cloud" (Google Cloud Chirp 3: HD / Neural2, fallback to Pocket TTS)
+# | "pocket" (100% local on CPU)
 backend = "auto"
-# Google Cloud Text-to-Speech API-Key (leer = GOOGLE_CLOUD_TTS_API_KEY aus .env nutzen)
+# Google Cloud Text-to-Speech API key (leave empty to load GOOGLE_CLOUD_TTS_API_KEY from .env):
 google_api_key = ""
-# Standard-Stimme: de-DE-Chirp3-HD-Leda (Alternativen: Kore, Aoede, Zephyr, Neural2-G, Wavenet-G …)
+# Default voice: de-DE-Chirp3-HD-Leda (alternatives: Kore, Aoede, Zephyr, Neural2-G, Wavenet-G, ...)
 google_voice = "de-DE-Chirp3-HD-Leda"
 google_speaking_rate = 1.0
-# Sicherheits-Cap pro Kalendermonat (Free-Tier: 1.000.000 für Chirp 3 HD / Neural2; 0 = unbegrenzt)
+# Monthly safety cap in characters (Free tier: 1,000,000 for Chirp 3 HD / Neural2; 0 = unlimited):
 google_monthly_char_cap = 900000
-# Lokales Pocket-TTS-Modell (auch automatischer Offline-/Cap-Fallback):
-# Verfügbare Modelle: german_24l, german, english, french_24l, french, spanish_24l, spanish, italian_24l, italian, portuguese_24l, portuguese, dutch_24l, dutch
+# Local Pocket TTS model (also used as automatic offline / cap fallback):
+# Available models: german_24l, german, english, french_24l, french, spanish_24l, spanish, italian_24l, italian, portuguese_24l, portuguese, dutch_24l, dutch
 language = "german_24l"
-# Beliebte Pocket-Stimmen: anna, cosette, estelle, alba, vera, fantine, eponine, azelma, mary, jane, eve, juergen
+# Popular Pocket voices: anna, cosette, estelle, alba, vera, fantine, eponine, azelma, mary, jane, eve, juergen
 voice = "anna"
 threads = 4
 quantize = true
@@ -71,19 +71,19 @@ volume = 1.0
 radio_beep = true
 
 [ipc]
-# Leer = Standard ($XDG_RUNTIME_DIR/cora-sc.sock bzw. /tmp/cora-sc-<uid>.sock)
+# Empty = default ($XDG_RUNTIME_DIR/cora-sc.sock or /tmp/cora-sc-<user>.sock; loopback TCP on Windows)
 socket_path = ""
 
 [controls]
-# Schiffssteuerung / Sprachbefehle aktivieren (jederzeit per Topbar-Toggle umschaltbar)
+# Enable ship controls / voice commands (can be toggled anytime from the cockpit top bar)
 enabled = true
-# Input-Backend: "auto" (Linux: /dev/uinput -> ydotool Fallback) | "uinput" | "ydotool" | "dry_run"
+# Input backend: "auto" (Linux: /dev/uinput -> ydotool fallback) | "uinput" | "ydotool" | "dry_run"
 backend = "auto"
-# Dry-Run: simuliert und loggt alle Tastendrücke ohne echte Eingaben ans Spiel zu senden
+# Dry-Run: simulates and logs all keystrokes without sending real OS input to the game
 dry_run = false
-# Optionaler Pilotensitz-Guard: nur ausführen, wenn Game.log den Pilotensitz meldet
+# Optional pilot-seat guard: only execute when Game.log reports an active pilot seat
 require_pilot_seat = false
-# Gefährliche Befehle (Self-Destruct, Eject, Exit Seat, Backspace, LAlt+Y) blockieren & loggen
+# Block & log dangerous commands (Self-Destruct, Eject, Exit Seat, Backspace, Alt+Y)
 block_dangerous = true
-# Verzögerung (ms) beim Klick auf "Test" im Steuerungs-Tab, um ins Spiel zu wechseln
+# Delay (ms) when clicking "Test" in the Controls tab so you have time to focus Star Citizen
 test_delay_ms = 2000
