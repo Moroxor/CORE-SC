@@ -268,6 +268,7 @@ struct SettingsForm {
     proactive_cooldown_secs: u64,
     salvage_alerts_enabled: bool,
     response_length: String,
+    system_prompt: String,
     custom_instructions: String,
     llm_provider: String,
     new_api_key: String,
@@ -307,6 +308,7 @@ impl SettingsForm {
             proactive_cooldown_secs: cfg.copilot.proactive_cooldown_secs,
             salvage_alerts_enabled: cfg.copilot.salvage_alerts_enabled,
             response_length: cfg.copilot.response_length.clone(),
+            system_prompt: cfg.copilot.system_prompt.clone(),
             custom_instructions: cfg.copilot.custom_instructions.clone(),
             llm_provider: cfg.llm_provider.clone(),
             new_api_key: String::new(),
@@ -355,6 +357,7 @@ impl SettingsForm {
             proactive_cooldown_secs: self.proactive_cooldown_secs,
             salvage_alerts_enabled: self.salvage_alerts_enabled,
             response_length: self.response_length.clone(),
+            system_prompt: self.system_prompt.clone(),
             custom_instructions: self.custom_instructions.clone(),
             llm_provider: self.llm_provider.clone(),
             new_api_key: if trimmed_key.is_empty() {
@@ -3090,6 +3093,60 @@ impl CockpitApp {
                             {
                                 self.settings_dirty = true;
                             }
+                            ui.end_row();
+
+                            ui.label(RichText::new("System-Prompt (Persona)").color(TEXT_MUTED));
+                            ui.vertical(|ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::multiline(
+                                            &mut self.settings_form.system_prompt,
+                                        )
+                                        .desired_rows(7)
+                                        .desired_width(520.0)
+                                        .hint_text(
+                                            "Leer = eingebauter Standard-System-Prompt. Unterstützt Platzhalter: {pilot}, {bot}, {sarcasm}",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_dirty = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(subtle_button("Standard-Vorlage laden"))
+                                        .on_hover_text(
+                                            "Lädt den eingebauten Standard-System-Prompt ins Textfeld zum Bearbeiten",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.settings_form.system_prompt =
+                                            crate::brain::DEFAULT_SYSTEM_PROMPT_TEMPLATE.to_string();
+                                        self.settings_dirty = true;
+                                    }
+                                    if !self.settings_form.system_prompt.trim().is_empty()
+                                        && ui
+                                            .add(subtle_button("Auf Standard zurücksetzen"))
+                                            .clicked()
+                                    {
+                                        self.settings_form.system_prompt.clear();
+                                        self.settings_dirty = true;
+                                    }
+                                    if self.settings_form.system_prompt.trim().is_empty() {
+                                        pill_badge(ui, "Standard aktiv", TEXT_MUTED);
+                                    } else {
+                                        pill_badge(ui, "Eigener System-Prompt", ACCENT_VIOLET);
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "Antwortlänge, Tool-Calling (Schiffssteuerung) & Audio-Format bleiben automatisch geschützt angehängt.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
                             ui.end_row();
 
                             ui.label(RichText::new("Eigene Stil-Anweisung").color(TEXT_MUTED));

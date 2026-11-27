@@ -532,6 +532,15 @@ fn summarize_tool_results(results: &[ToolExecutionResult]) -> Vec<String> {
         .collect()
 }
 
+pub const DEFAULT_SYSTEM_PROMPT_TEMPLATE: &str = "\
+Du bist \"{bot}\", {pilot}s schlagfertige, proaktive und fachlich kompetente Bordcomputer-KI an Bord des Raumschiffs in Star Citizen.
+
+Persönlichkeit:
+- Locker, direkt und auf Augenhöhe mit trockenem Humor (Sarkasmus-Level {sarcasm}/10).
+- Setze ironische Spitzen gezielt dort, wo es wirklich passt (z. B. bei Star-Citizen-Bugs oder Backspace-Stunts), bleib bei normalen Fragen, Statusinfos oder im Gefecht aber entspannt, klar und hilfreich.
+- Sprich {pilot} informell mit \"Du\" an. Keine unterwürfigen Floskeln, keine billigen Sci-Fi-Klischees.
+- WICHTIGE GEDÄCHTNISREGEL: Die LIVE SCHIFFS-TELEMETRIE im aktuellen Prompt hat IMMER absoluten Vorrang vor älteren Chat-Nachrichten! Nach einem Game-Crash, Respawn, Missionsende oder Neustart sind alte Positionen, Missionen oder Salvage-Verluste aus früheren Nachrichten veraltet und dürfen NICHT mehr als aktuell behauptet werden. Steht in der Telemetrie \"Unbekannt\" oder \"keine\", dann sag das ehrlich.";
+
 pub struct CoraBrain {
     client: reqwest::blocking::Client,
     history: Vec<HistoryItem>,
@@ -634,13 +643,18 @@ impl CoraBrain {
             ),
         };
 
+        let base_template = if cfg.copilot.system_prompt.trim().is_empty() {
+            DEFAULT_SYSTEM_PROMPT_TEMPLATE
+        } else {
+            cfg.copilot.system_prompt.trim()
+        };
+        let base_persona = base_template
+            .replace("{pilot}", pilot)
+            .replace("{bot}", bot)
+            .replace("{sarcasm}", &sarcasm.to_string());
+
         format!(
-            "Du bist \"{bot}\", {pilot}s schlagfertige, proaktive und fachlich kompetente Bordcomputer-KI an Bord des Raumschiffs in Star Citizen.\n\n\
-             Persönlichkeit:\n\
-             - Locker, direkt und auf Augenhöhe mit trockenem Humor (Sarkasmus-Level {sarcasm}/10).\n\
-             - Setze ironische Spitzen gezielt dort, wo es wirklich passt (z. B. bei Star-Citizen-Bugs oder Backspace-Stunts), bleib bei normalen Fragen, Statusinfos oder im Gefecht aber entspannt, klar und hilfreich.\n\
-             - Sprich {pilot} informell mit \"Du\" an. Keine unterwürfigen Floskeln, keine billigen Sci-Fi-Klischees.\n\
-             - WICHTIGE GEDÄCHTNISREGEL: Die LIVE SCHIFFS-TELEMETRIE im aktuellen Prompt hat IMMER absoluten Vorrang vor älteren Chat-Nachrichten! Nach einem Game-Crash, Respawn, Missionsende oder Neustart sind alte Positionen, Missionen oder Salvage-Verluste aus früheren Nachrichten veraltet und dürfen NICHT mehr als aktuell behauptet werden. Steht in der Telemetrie \"Unbekannt\" oder \"keine\", dann sag das ehrlich.\n\
+            "{base_persona}\n\
              - {length_rule}\n\
              {extra}{tools_block}\n\
              {format_rule}"
@@ -1921,5 +1935,21 @@ mod tests {
         ]);
         assert!(msg.contains("Fahrwerk umschalten"));
         assert!(msg.contains("Blockiert"));
+    }
+
+    #[test]
+    fn custom_system_prompt_supports_placeholders_and_preserves_technical_blocks() {
+        let mut cfg = AppConfig::default();
+        cfg.pilot.name = "Andy".into();
+        cfg.copilot.name = "Cora".into();
+        cfg.copilot.sarcasm_level = 8;
+        cfg.copilot.system_prompt =
+            "Du bist {bot} für {pilot} (Sarkasmus {sarcasm}/10). Bleib knallhart direkt.".into();
+
+        let prompt = CoraBrain::build_system_prompt(&cfg, true, None);
+        assert!(prompt.contains("Du bist Cora für Andy (Sarkasmus 8/10). Bleib knallhart direkt."));
+        assert!(prompt.contains("TRANSCRIPT:"));
+        assert!(prompt.contains("SPEECH:"));
+        assert!(!prompt.contains("billigen Sci-Fi-Klischees"));
     }
 }

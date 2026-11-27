@@ -69,6 +69,10 @@ pub struct CopilotConfig {
     /// "short" (1-2 Sätze) | "normal" (2-5 Sätze, Standard) | "detailed" (4-8 Sätze)
     #[serde(default = "default_response_length")]
     pub response_length: String,
+    /// Optional complete override for the base persona system prompt (empty = built-in default).
+    /// Supports placeholders `{pilot}`, `{bot}`, `{sarcasm}`.
+    #[serde(default)]
+    pub system_prompt: String,
     #[serde(default)]
     pub custom_instructions: String,
 }
@@ -272,6 +276,7 @@ impl Default for CopilotConfig {
             proactive_cooldown_secs: default_cooldown(),
             salvage_alerts_enabled: true,
             response_length: default_response_length(),
+            system_prompt: String::new(),
             custom_instructions: String::new(),
         }
     }

@@ -79,6 +79,7 @@ pub struct ConfigPatch {
     pub proactive_cooldown_secs: u64,
     pub salvage_alerts_enabled: bool,
     pub response_length: String,
+    pub system_prompt: String,
     pub custom_instructions: String,
     pub llm_provider: String,
     /// Only overwrites stored Gemini API key when `Some(non_empty)`.

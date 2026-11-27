@@ -1975,6 +1975,7 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
         cfg.copilot.salvage_alerts_enabled = patch.salvage_alerts_enabled;
         cfg.copilot.response_length =
             crate::config::normalize_response_length(&patch.response_length);
+        cfg.copilot.system_prompt = patch.system_prompt;
         cfg.copilot.custom_instructions = patch.custom_instructions;
 
         let prov = patch.llm_provider.trim().to_lowercase();

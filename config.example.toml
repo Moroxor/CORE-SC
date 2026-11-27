@@ -17,6 +17,8 @@ proactive_cooldown_secs = 10
 salvage_alerts_enabled = true
 # Antwortlänge: "short" (1-2 Sätze, Gefecht) | "normal" (2-5 Sätze, Standard) | "detailed" (4-8 Sätze)
 response_length = "normal"
+# Optionaler kompletter eigener System-Prompt für die Persona (leer = eingebauter Standard; Platzhalter: {pilot}, {bot}, {sarcasm}):
+system_prompt = ""
 # Optionale eigene Stil-Anweisung für den System-Prompt:
 custom_instructions = ""
 
