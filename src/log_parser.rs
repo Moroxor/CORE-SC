@@ -22,6 +22,7 @@ static MANUFACTURER_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
         ("CRUS", "Crusader"),
         ("DRAK", "Drake"),
         ("ESPR", "Esperia"),
+        ("GAMA", "Gatac"),
         ("GATC", "Gatac"),
         ("GRIN", "Greycat"),
         ("KRIG", "Kruger"),
@@ -68,6 +69,24 @@ static RE_LOCATION_INV: LazyLock<Regex> = LazyLock::new(|| {
 pub static RE_VEHICLE_CTRL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<Vehicle Control Flow>.*?CVehicleMovementBase::(SetDriver|ClearDriver):.*?'([^']+)'")
         .unwrap()
+});
+pub static RE_NAV_PILOT_SEAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\[ItemNavigation\].*?\|\s*([A-Za-z0-9_]+)\[\d+\]\|CSCItemNavigation::GetStarmapRouteSegmentData\|",
+    )
+    .unwrap()
+});
+static RE_SHIP_CHANNEL_JOIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"<SHUDEvent_OnNotification> Added notification "You have joined channel '([^':\r\n]+?)\s*:\s*([^'\r\n]+)'"#,
+    )
+    .unwrap()
+});
+static RE_SHIP_CHANNEL_LEAVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"<SHUDEvent_OnNotification> Added notification "You have left (?:the )?channel '([^':\r\n]+?)\s*:\s*([^'\r\n]+)'"#,
+    )
+    .unwrap()
 });
 pub static RE_QT_SELECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<Player Selected Quantum Target - Local>.*?\|\s*([A-Za-z0-9_]+)\[\d+\]\|.*?selected point\s+(\S+)\s+as their destination").unwrap()
@@ -220,6 +239,10 @@ impl Default for ShipState {
 
 impl ShipState {
     pub fn to_prompt_context(&self) -> String {
+        self.to_prompt_context_with_salvage(true)
+    }
+
+    pub fn to_prompt_context_with_salvage(&self, include_salvage_warnings: bool) -> String {
         let mut zone_flags = Vec::new();
         match self.armistice_zone {
             Some(true) => zone_flags.push("Armistice Zone"),
@@ -271,7 +294,9 @@ impl ShipState {
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        let salvage_str = if self.salvage_lost_count > 0 {
+        let salvage_str = if !include_salvage_warnings {
+            "Warnungen stummgeschaltet (nicht ungefragt erwähnen)".to_string()
+        } else if self.salvage_lost_count > 0 {
             format!(
                 "{}x Material vom Server verworfen ({} Einheiten)",
                 self.salvage_lost_count, self.salvage_lost_units
@@ -554,6 +579,64 @@ impl GameLogParser {
                     priority: 1,
                 }));
             }
+        }
+
+        // 4b. SC 4.10+ pilot-seat takeover detection:
+        // CIG 4.10 only logs `ClearDriver` on seat exit and omits `SetDriver` on seat enter,
+        // but fires `CSCItemNavigation::GetStarmapRouteSegmentData` strictly for the local
+        // player's active pilot-seat ship HUD! Deduplicate so repeated ticks cause zero spam.
+        if let Some(c) = RE_NAV_PILOT_SEAT.captures(line) {
+            let ship = format_ship_name(&c[1]);
+            if !self.state.in_pilot_seat || self.state.current_ship != ship {
+                let prev_ship = self.state.current_ship.clone();
+                self.state.current_ship = ship.clone();
+                self.state.in_pilot_seat = true;
+                self.state.session_crashed = false;
+                let changed = prev_ship != "Zu Fuß / Unbekannt" && prev_ship != ship;
+                return Some(self.record(GameEvent {
+                    kind: "ship_enter".to_string(),
+                    summary: format!("Pilotensitz übernommen: {ship}."),
+                    timestamp: ts,
+                    proactive: changed,
+                    priority: if changed { 2 } else { 1 },
+                }));
+            }
+            return None;
+        }
+
+        // 4c. SC 4.10+ multiline ship comms channel join/leave (boarding / leaving ship interior)
+        if let Some(c) = RE_SHIP_CHANNEL_JOIN.captures(line) {
+            let ship = c[1].trim().to_string();
+            if !ship.is_empty() && self.state.current_ship != ship {
+                self.state.current_ship = ship.clone();
+                self.state.session_crashed = false;
+                return Some(self.record(GameEvent {
+                    kind: "ship_board".to_string(),
+                    summary: format!("Schiff betreten: {ship}."),
+                    timestamp: ts,
+                    proactive: false,
+                    priority: 1,
+                }));
+            }
+            return None;
+        }
+        if let Some(c) = RE_SHIP_CHANNEL_LEAVE.captures(line) {
+            let ship = c[1].trim().to_string();
+            let was_on_ship = self.state.in_pilot_seat
+                || self.state.current_ship != "Zu Fuß / Unbekannt";
+            self.state.in_pilot_seat = false;
+            self.state.current_ship = "Zu Fuß / Unbekannt".to_string();
+            self.state.quantum_in_transit = false;
+            if was_on_ship {
+                return Some(self.record(GameEvent {
+                    kind: "ship_leave".to_string(),
+                    summary: format!("Schiff verlassen: {ship}."),
+                    timestamp: ts,
+                    proactive: false,
+                    priority: 1,
+                }));
+            }
+            return None;
         }
 
         // 5. Quantum target selected
@@ -1093,5 +1176,50 @@ mod tests {
         assert_eq!(p.state.active_objectives.len(), 1);
         p.parse_line(r#"<2026-11-25T01:03:00.000Z> [Notice] <SHUDEvent_OnNotification> Added notification "Objective Withdrawn: Return to HDSF-Colfax: ""#);
         assert!(p.state.active_objectives.is_empty());
+    }
+
+    #[test]
+    fn sc_4_10_pilot_seat_and_ship_channel_lifecycle() {
+        let mut p = GameLogParser::new();
+
+        // 1. Boarding ship (multiline notification) updates ship name without claiming pilot seat yet
+        let ev_board = p.parse_line(
+            r#"<2026-11-26T21:51:52.643Z> [Notice] <SHUDEvent_OnNotification> Added notification "You have joined channel 'Gatac Hyun : Moroxor'."#,
+        );
+        assert_eq!(ev_board.unwrap().kind, "ship_board");
+        assert_eq!(p.state.current_ship, "Gatac Hyun");
+        assert!(!p.state.in_pilot_seat);
+
+        // 2. Sitting in pilot seat triggers GetStarmapRouteSegmentData -> in_pilot_seat = true
+        let ev_seat = p.parse_line(
+            r#"<2026-11-26T21:52:18.485Z> [Notice] <Failed to get starmap route data!> [ItemNavigation][CL][1084] | NOT AUTH | GAMA_Hyun_952949575156[952949575156]|CSCItemNavigation::GetStarmapRouteSegmentData|No Route loaded! [Team_CGP4][QuantumTravel]"#,
+        );
+        assert_eq!(ev_seat.unwrap().kind, "ship_enter");
+        assert_eq!(p.state.current_ship, "Gatac Hyun");
+        assert!(p.state.in_pilot_seat);
+
+        // Repeated nav ticks while seated produce ZERO duplicate events
+        assert!(
+            p.parse_line(
+                r#"<2026-11-26T21:52:45.000Z> [Notice] <Failed to get starmap route data!> [ItemNavigation][CL][1084] | NOT AUTH | GAMA_Hyun_952949575156[952949575156]|CSCItemNavigation::GetStarmapRouteSegmentData|No Route loaded! [Team_CGP4][QuantumTravel]"#,
+            )
+            .is_none()
+        );
+
+        // 3. Standing up from pilot seat triggers ClearDriver -> in_pilot_seat = false (still aboard ship)
+        let ev_exit = p.parse_line(
+            r#"<2026-11-26T21:53:01.859Z> [Notice] <Vehicle Control Flow> CVehicleMovementBase::ClearDriver: Local client node [204771963540] releasing control token for 'GAMA_Hyun_952949575156' [952949575156] [Team_CGP4][Vehicle]"#,
+        );
+        assert_eq!(ev_exit.unwrap().kind, "ship_exit");
+        assert!(!p.state.in_pilot_seat);
+        assert_eq!(p.state.current_ship, "Gatac Hyun");
+
+        // 4. Leaving ship completely triggers channel leave -> Zu Fuß / Unbekannt
+        let ev_leave = p.parse_line(
+            r#"<2026-11-26T21:54:29.222Z> [Notice] <SHUDEvent_OnNotification> Added notification "You have left the channel 'Gatac Hyun : Moroxor'."#,
+        );
+        assert_eq!(ev_leave.unwrap().kind, "ship_leave");
+        assert!(!p.state.in_pilot_seat);
+        assert_eq!(p.state.current_ship, "Zu Fuß / Unbekannt");
     }
 }

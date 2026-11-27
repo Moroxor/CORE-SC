@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub tts: TtsConfig,
     #[serde(default)]
     pub ipc: IpcConfig,
+    #[serde(default)]
+    pub controls: ControlsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,11 @@ pub struct CopilotConfig {
     pub proactive_enabled: bool,
     #[serde(default = "default_cooldown")]
     pub proactive_cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub salvage_alerts_enabled: bool,
+    /// "short" (1-2 Sätze) | "normal" (2-5 Sätze, Standard) | "detailed" (4-8 Sätze)
+    #[serde(default = "default_response_length")]
+    pub response_length: String,
     #[serde(default)]
     pub custom_instructions: String,
 }
@@ -78,6 +85,17 @@ pub struct GeminiConfig {
 pub struct TtsConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// "auto" (Google Cloud TTS if key present, else Pocket; auto-fallback) | "google_cloud" | "pocket"
+    #[serde(default = "default_tts_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub google_api_key: String,
+    #[serde(default = "default_google_voice")]
+    pub google_voice: String,
+    #[serde(default = "default_google_speaking_rate")]
+    pub google_speaking_rate: f32,
+    #[serde(default = "default_google_monthly_cap")]
+    pub google_monthly_char_cap: u64,
     #[serde(default = "default_tts_language")]
     pub language: String,
     #[serde(default = "default_tts_voice")]
@@ -98,6 +116,23 @@ pub struct IpcConfig {
     pub socket_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// "auto" (Linux: /dev/uinput -> ydotool fallback) | "uinput" | "ydotool" | "dry_run"
+    #[serde(default = "default_controls_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub require_pilot_seat: bool,
+    #[serde(default = "default_true")]
+    pub block_dangerous: bool,
+    #[serde(default = "default_test_delay_ms")]
+    pub test_delay_ms: u64,
+}
+
 /// Sanitized copy sent to GUI clients (never leaks raw API keys over IPC; reports key status).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeConfig {
@@ -110,8 +145,10 @@ pub struct SafeConfig {
     pub openai_model: String,
     pub openai_stt_model: String,
     pub has_openai_api_key: bool,
+    pub has_google_tts_api_key: bool,
     pub tts: TtsConfig,
     pub ipc: IpcConfig,
+    pub controls: ControlsConfig,
     pub resolved_game_log: String,
     pub resolved_socket_path: String,
 }
@@ -147,6 +184,16 @@ fn default_true() -> bool {
 fn default_cooldown() -> u64 {
     10
 }
+fn default_response_length() -> String {
+    "normal".to_string()
+}
+pub fn normalize_response_length(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "short" | "kurz" => "short".to_string(),
+        "detailed" | "ausführlich" | "ausfuehrlich" | "long" | "lang" => "detailed".to_string(),
+        _ => "normal".to_string(),
+    }
+}
 fn default_models() -> Vec<String> {
     vec![
         "gemini-3.5-flash-lite".to_string(),
@@ -158,6 +205,25 @@ fn default_models() -> Vec<String> {
 fn default_tts_language() -> String {
     "german_24l".to_string()
 }
+fn default_tts_backend() -> String {
+    "auto".to_string()
+}
+fn default_google_voice() -> String {
+    crate::tts::google_cloud::DEFAULT_GOOGLE_VOICE.to_string()
+}
+fn default_google_speaking_rate() -> f32 {
+    1.0
+}
+fn default_google_monthly_cap() -> u64 {
+    crate::tts::google_cloud::DEFAULT_GOOGLE_MONTHLY_CAP
+}
+pub fn normalize_tts_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "google_cloud" | "google" | "cloud" | "chirp" => "google_cloud".to_string(),
+        "pocket" | "local" => "pocket".to_string(),
+        _ => "auto".to_string(),
+    }
+}
 fn default_tts_voice() -> String {
     "anna".to_string()
 }
@@ -166,6 +232,25 @@ fn default_threads() -> usize {
 }
 fn default_volume() -> f32 {
     1.0
+}
+fn default_controls_backend() -> String {
+    "auto".to_string()
+}
+fn default_test_delay_ms() -> u64 {
+    2000
+}
+
+impl Default for ControlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: default_controls_backend(),
+            dry_run: false,
+            require_pilot_seat: false,
+            block_dangerous: true,
+            test_delay_ms: default_test_delay_ms(),
+        }
+    }
 }
 
 impl Default for PilotConfig {
@@ -185,6 +270,8 @@ impl Default for CopilotConfig {
             sarcasm_level: default_sarcasm(),
             proactive_enabled: true,
             proactive_cooldown_secs: default_cooldown(),
+            salvage_alerts_enabled: true,
+            response_length: default_response_length(),
             custom_instructions: String::new(),
         }
     }
@@ -237,12 +324,28 @@ impl Default for TtsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            backend: default_tts_backend(),
+            google_api_key: String::new(),
+            google_voice: default_google_voice(),
+            google_speaking_rate: default_google_speaking_rate(),
+            google_monthly_char_cap: default_google_monthly_cap(),
             language: default_tts_language(),
             voice: default_tts_voice(),
             threads: default_threads(),
             quantize: true,
             volume: default_volume(),
             radio_beep: true,
+        }
+    }
+}
+
+impl TtsConfig {
+    pub fn should_use_google_cloud(&self) -> bool {
+        let has_key = !self.google_api_key.trim().is_empty();
+        match self.backend.as_str() {
+            "google_cloud" => has_key,
+            "pocket" => false,
+            _ => has_key, // "auto": prefer Google Cloud when configured
         }
     }
 }
@@ -257,6 +360,7 @@ impl Default for AppConfig {
             openai: OpenAiConfig::default(),
             tts: TtsConfig::default(),
             ipc: IpcConfig::default(),
+            controls: ControlsConfig::default(),
         }
     }
 }
@@ -379,6 +483,12 @@ impl AppConfig {
         {
             cfg.openai.api_key = key;
         }
+        if cfg.tts.google_api_key.trim().is_empty()
+            && let Some(key) = env_or_dotenv("GOOGLE_CLOUD_TTS_API_KEY")
+                .or_else(|| env_or_dotenv("GOOGLE_TTS_API_KEY"))
+        {
+            cfg.tts.google_api_key = key;
+        }
         if let Some(prov) = env_or_dotenv("CORA_LLM_PROVIDER") {
             cfg.llm.provider = prov.to_lowercase();
         }
@@ -405,8 +515,16 @@ impl AppConfig {
             cfg.llm.provider = default_llm_provider();
         }
         cfg.copilot.sarcasm_level = cfg.copilot.sarcasm_level.clamp(1, 10);
+        cfg.copilot.response_length = normalize_response_length(&cfg.copilot.response_length);
+        cfg.tts.backend = normalize_tts_backend(&cfg.tts.backend);
+        if cfg.tts.google_voice.trim().is_empty() {
+            cfg.tts.google_voice = default_google_voice();
+        }
+        cfg.tts.google_speaking_rate = cfg.tts.google_speaking_rate.clamp(0.5, 2.0);
         cfg.tts.threads = cfg.tts.threads.clamp(1, 16);
         cfg.tts.volume = cfg.tts.volume.clamp(0.0, 2.0);
+        cfg.controls.backend = crate::input::normalize_backend_pref(&cfg.controls.backend);
+        cfg.controls.test_delay_ms = cfg.controls.test_delay_ms.clamp(0, 10_000);
         if cfg.gemini.models.is_empty() {
             cfg.gemini.models = default_models();
         }
@@ -440,6 +558,11 @@ impl AppConfig {
     }
 
     pub fn to_safe(&self, socket_override: Option<&Path>) -> SafeConfig {
+        let mut safe_tts = self.tts.clone();
+        let has_google_tts_api_key = !safe_tts.google_api_key.trim().is_empty();
+        // Privacy invariant: NEVER leak raw Google Cloud TTS API key over IPC!
+        safe_tts.google_api_key.clear();
+
         SafeConfig {
             pilot: self.pilot.clone(),
             copilot: self.copilot.clone(),
@@ -451,8 +574,10 @@ impl AppConfig {
             openai_stt_model: self.openai.stt_model.clone(),
             has_openai_api_key: !self.openai.api_key.trim().is_empty()
                 || self.openai.is_local_endpoint(),
-            tts: self.tts.clone(),
+            has_google_tts_api_key,
+            tts: safe_tts,
             ipc: self.ipc.clone(),
+            controls: self.controls.clone(),
             resolved_game_log: self.resolved_game_log().display().to_string(),
             resolved_socket_path: self.resolved_socket_path(socket_override).display().to_string(),
         }

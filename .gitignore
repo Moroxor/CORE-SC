@@ -3,6 +3,8 @@
 /config.toml
 /fleet.json
 /pronunciation.toml
+/controls.toml
+/tts_usage.json
 /.venv/
 __pycache__/
 *.pyc

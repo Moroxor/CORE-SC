@@ -3,6 +3,7 @@
 pub mod config;
 pub mod defaults;
 pub mod download;
+pub mod google_cloud;
 pub mod model;
 pub mod rng;
 pub mod text;

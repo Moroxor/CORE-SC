@@ -3,8 +3,12 @@
 //! Pocket TTS streaming, tracing log capture, and multi-client local NDJSON IPC.
 
 use crate::audio::{MicRecorder, PersistentAudioOutput};
-use crate::brain::{BrainDebugSnapshot, CoraBrain};
+use crate::brain::{
+    BrainDebugSnapshot, CoraBrain, ShipCommandCall, ToolExecutionResult, ToolSpec,
+    format_local_tool_confirmation,
+};
 use crate::config::AppConfig;
+use crate::controls::{ControlManager, FallbackMatch, check_dangerous_text};
 use crate::fleet::FleetTracker;
 use crate::ipc::{
     ChatEntry, ClientCommand, ConfigPatch, DaemonEvent, DebugLogEntry, DebugSnapshot, IpcListener,
@@ -12,6 +16,7 @@ use crate::ipc::{
 };
 use crate::log_parser::{GameEvent, GameLogParser, GameLogWatcher};
 use crate::pronunciation::PronunciationDict;
+use crate::tts::google_cloud::{GoogleCloudTtsClient, MonthlyUsageTracker, short_voice_label};
 use crate::tts::{PocketEngine, TtsSynthMetrics};
 use anyhow::{Context, Result};
 use chrono::{Local, Utc};
@@ -254,6 +259,12 @@ enum TtsJob {
         generation: u64,
         original_text: String,
         normalized_text: String,
+        cloud_text: String,
+        use_google_cloud: bool,
+        google_api_key: String,
+        google_voice: String,
+        google_speaking_rate: f32,
+        google_monthly_char_cap: u64,
         voice: String,
         language: String,
         quantize: bool,
@@ -286,6 +297,7 @@ struct DaemonCtx {
     brain: Mutex<CoraBrain>,
     brain_debug: Mutex<BrainDebugSnapshot>,
     pron: Mutex<PronunciationDict>,
+    controls: Mutex<ControlManager>,
 
     chat: Mutex<VecDeque<ChatEntry>>,
     audio_out: Mutex<Option<Arc<PersistentAudioOutput>>>,
@@ -418,6 +430,13 @@ impl DaemonCtx {
             let p = self.pron.lock().unwrap_or_else(|e| e.into_inner());
             (p.user_rules.clone(), p.builtin_rules.clone())
         };
+        let controls = {
+            let dry = config.controls.dry_run;
+            self.controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(dry)
+        };
         let clients = connected_clients_override.unwrap_or_else(|| self.hub.client_count());
         let debug = self.build_debug_snapshot_with_clients(clients);
         let debug_logs = self.debug_logs.snapshot();
@@ -431,9 +450,197 @@ impl DaemonCtx {
             chat,
             user_pron_rules,
             builtin_pron_rules,
+            controls,
             debug,
             debug_logs,
             mic_recording,
+        }
+    }
+
+    fn broadcast_controls(&self) {
+        let dry = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .controls
+            .dry_run;
+        let snap = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(dry);
+        self.hub
+            .broadcast(DaemonEvent::ControlsUpdated { controls: snap });
+    }
+
+    fn build_tool_spec(&self, cfg: &AppConfig) -> Option<ToolSpec> {
+        if !cfg.controls.enabled {
+            return None;
+        }
+        let catalog_prompt = self
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .build_tool_catalog_prompt(&cfg.controls);
+        Some(ToolSpec {
+            catalog_prompt,
+            openai_tools: ControlManager::build_openai_tools_json(),
+            gemini_tools_text: ControlManager::build_gemini_tools_json(false),
+            gemini_tools_audio: ControlManager::build_gemini_tools_json(true),
+        })
+    }
+
+    fn execute_ship_commands(
+        &self,
+        cfg: &AppConfig,
+        state: &crate::log_parser::ShipState,
+        cmds: &[ShipCommandCall],
+        source: &str,
+    ) -> Vec<ToolExecutionResult> {
+        let mut results = Vec::with_capacity(cmds.len());
+        let mut audits = Vec::with_capacity(cmds.len());
+        {
+            let mut ctrl = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            for cmd in cmds {
+                let res = ctrl.execute_action(
+                    &cfg.controls,
+                    state,
+                    &cmd.action_id,
+                    cmd.repeat,
+                    source,
+                );
+                audits.push((res.outcome.clone(), res.keys_summary.clone(), res.message.clone(), res.audit.clone()));
+                results.push(ToolExecutionResult {
+                    action_id: res.action_id,
+                    action_name: res.action_name,
+                    ok: res.ok,
+                    outcome: res.outcome,
+                    message: res.message,
+                });
+            }
+        }
+
+        for (outcome, keys_summary, message, audit) in audits {
+            self.hub
+                .broadcast(DaemonEvent::ControlAuditAdded { entry: audit });
+            let label = match outcome.as_str() {
+                "executed" => "Steuerung",
+                "dry_run" => "Dry-Run",
+                "blocked" => "Gesperrt",
+                _ => "Steuerung-Fehler",
+            };
+            let sender = if outcome == "error" {
+                "error"
+            } else {
+                "action"
+            };
+            self.push_chat(
+                sender,
+                label,
+                message,
+                format!("{source} · [{keys_summary}]"),
+            );
+        }
+        self.broadcast_controls();
+        results
+    }
+
+    fn note_dangerous_attempt_if_unlogged(
+        &self,
+        cfg: &AppConfig,
+        pilot_text: &str,
+        source: &str,
+        already_executed_tools: &[String],
+    ) {
+        if !cfg.controls.block_dangerous || !already_executed_tools.is_empty() {
+            return;
+        }
+        if let Some(reason) = check_dangerous_text(pilot_text) {
+            let audit = {
+                let mut ctrl = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.record_blocked_dangerous(pilot_text.trim(), source, reason)
+            };
+            self.hub.broadcast(DaemonEvent::ControlAuditAdded {
+                entry: audit.clone(),
+            });
+            self.push_chat(
+                "action",
+                "Gesperrt",
+                audit.detail,
+                format!("{source} · Sicherheits-Sperre"),
+            );
+            self.broadcast_controls();
+        }
+    }
+
+    /// Invoked ONLY when the LLM fails/is unreachable so pilot voice/text commands
+    /// still reach the ship via local phrase matching + local Pocket TTS confirmation.
+    fn try_local_control_fallback(
+        &self,
+        cfg: &AppConfig,
+        state: &crate::log_parser::ShipState,
+        pilot_text: &str,
+    ) -> bool {
+        if !cfg.controls.enabled {
+            return false;
+        }
+        let matched = {
+            let ctrl = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.match_local_fallback(pilot_text, cfg.controls.block_dangerous)
+        };
+
+        match matched {
+            FallbackMatch::None => false,
+            FallbackMatch::DangerousBlocked { requested, reason } => {
+                let audit = {
+                    let mut ctrl = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.record_blocked_dangerous(&requested, "fallback", &reason)
+                };
+                self.hub.broadcast(DaemonEvent::ControlAuditAdded {
+                    entry: audit.clone(),
+                });
+                self.push_chat(
+                    "action",
+                    "Gesperrt",
+                    audit.detail.clone(),
+                    "fallback · Sicherheits-Sperre".to_string(),
+                );
+                let speech = format!(
+                    "Sicherheits-Sperre aktiv: {reason} wurde blockiert und protokolliert."
+                );
+                self.push_chat(
+                    "copilot",
+                    &cfg.copilot.name,
+                    speech.clone(),
+                    "Offline-Fallback · Gesperrt".to_string(),
+                );
+                if cfg.tts.enabled {
+                    self.enqueue_speak(speech);
+                }
+                self.broadcast_controls();
+                true
+            }
+            FallbackMatch::Matched(pairs) => {
+                let cmds: Vec<ShipCommandCall> = pairs
+                    .into_iter()
+                    .map(|(action_id, repeat)| ShipCommandCall { action_id, repeat })
+                    .collect();
+                let results = self.execute_ship_commands(cfg, state, &cmds, "fallback");
+                let summary = format!(
+                    "KI gerade nicht erreichbar — Direktsteuerung: {}",
+                    format_local_tool_confirmation(&results)
+                );
+                self.push_chat(
+                    "copilot",
+                    &cfg.copilot.name,
+                    summary.clone(),
+                    "Offline-Fallback · Direktsteuerung".to_string(),
+                );
+                if cfg.tts.enabled {
+                    self.enqueue_speak(summary);
+                }
+                true
+            }
         }
     }
 
@@ -480,11 +687,14 @@ impl DaemonCtx {
         if trimmed.is_empty() {
             return;
         }
-        let normalized_text = {
+        let (normalized_text, cloud_text) = {
             let pron = self.pron.lock().unwrap_or_else(|e| e.into_inner());
-            pron.normalize_for_tts(&trimmed)
+            (
+                pron.normalize_for_tts(&trimmed),
+                pron.normalize_for_cloud_tts(&trimmed),
+            )
         };
-        if normalized_text.trim().is_empty() {
+        if normalized_text.trim().is_empty() && cloud_text.trim().is_empty() {
             return;
         }
         let tts_cfg = self
@@ -493,11 +703,18 @@ impl DaemonCtx {
             .unwrap_or_else(|e| e.into_inner())
             .tts
             .clone();
+        let use_google_cloud = tts_cfg.should_use_google_cloud();
         let generation = self.tts_generation.load(Ordering::SeqCst);
         let _ = self.tts_tx.send(TtsJob::Speak {
             generation,
             original_text: trimmed,
             normalized_text,
+            cloud_text,
+            use_google_cloud,
+            google_api_key: tts_cfg.google_api_key,
+            google_voice: tts_cfg.google_voice,
+            google_speaking_rate: tts_cfg.google_speaking_rate,
+            google_monthly_char_cap: tts_cfg.google_monthly_char_cap,
             voice: tts_cfg.voice,
             language: tts_cfg.language,
             quantize: tts_cfg.quantize,
@@ -554,7 +771,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(
-            "info,cora_sc=debug,daemon=debug,ipc=debug,tts=debug,audio=debug,brain=debug,fleet=debug,log_parser=debug,pronunciation=debug",
+            "info,cora_sc=debug,daemon=debug,ipc=debug,tts=debug,audio=debug,brain=debug,fleet=debug,log_parser=debug,pronunciation=debug,controls=debug",
         )
     });
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -590,25 +807,44 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
     let log_path = cfg.resolved_game_log();
     let fleet = FleetTracker::new(base_dir.join("fleet.json"));
     let pron = PronunciationDict::new(base_dir.join("pronunciation.toml"));
+    let controls = ControlManager::new(base_dir.join("controls.toml"), &cfg.controls.backend);
     let mut initial_parser = GameLogParser::new();
     initial_parser.state.fleet_summary = fleet.to_prompt_line();
     initial_parser.state.asop_entitlements = fleet.data.asop_entitlements;
     let parser = Arc::new(Mutex::new(initial_parser));
 
+    let initial_google_chars =
+        MonthlyUsageTracker::new(base_dir.join("tts_usage.json")).chars_used();
+    let use_google_start = cfg.tts.should_use_google_cloud();
     let initial_tts_status = TtsStatus {
         enabled: cfg.tts.enabled,
-        state: if cfg.tts.enabled {
-            "loading".into()
+        active_backend: if use_google_start {
+            "google_cloud".into()
         } else {
-            "idle".into()
+            "pocket".into()
         },
-        detail: if cfg.tts.enabled {
-            format!("Lade Pocket TTS ({})…", cfg.tts.language)
+        state: if !cfg.tts.enabled {
+            "idle".into()
+        } else if use_google_start {
+            "ready".into()
         } else {
+            "loading".into()
+        },
+        detail: if !cfg.tts.enabled {
             "Deaktiviert".into()
+        } else if use_google_start {
+            format!(
+                "Bereit (Google Cloud · {})",
+                short_voice_label(&cfg.tts.google_voice)
+            )
+        } else {
+            format!("Lade Pocket TTS ({})…", cfg.tts.language)
         },
         language: cfg.tts.language.clone(),
         voice: cfg.tts.voice.clone(),
+        google_voice: cfg.tts.google_voice.clone(),
+        google_chars_used: initial_google_chars,
+        google_char_cap: cfg.tts.google_monthly_char_cap,
         quantize: cfg.tts.quantize,
         threads: cfg.tts.threads,
         volume: cfg.tts.volume,
@@ -629,6 +865,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
         brain: Mutex::new(CoraBrain::new()),
         brain_debug: Mutex::new(BrainDebugSnapshot::default()),
         pron: Mutex::new(pron),
+        controls: Mutex::new(controls),
         chat: Mutex::new(VecDeque::with_capacity(MAX_CHAT_ENTRIES)),
         audio_out: Mutex::new(None),
         tts_status: Mutex::new(initial_tts_status),
@@ -655,7 +892,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
 
     // 3. Spawn background workers strictly AFTER the Unix socket is bound and ready.
     let tts_handle = spawn_tts_worker(ctx.clone(), tts_rx);
-    if cfg.tts.enabled {
+    if cfg.tts.enabled && !use_google_start {
         let _ = ctx.tts_tx.send(TtsJob::Preload {
             language: cfg.tts.language.clone(),
             voice: cfg.tts.voice.clone(),
@@ -760,7 +997,11 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
     let _ = ctx.tts_tx.send(TtsJob::Shutdown);
     thread::sleep(Duration::from_millis(50));
     let _ = tts_handle.join();
-    // Explicitly close persistent audio stream before process exit.
+    // Explicitly destroy any persistent uinput device & close audio stream before process exit.
+    ctx.controls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close_backend();
     let _ = ctx
         .audio_out
         .lock()
@@ -1030,6 +1271,50 @@ fn handle_client_command(
                 Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
             }
         }
+        ClientCommand::SetSalvageAlerts { enabled } => {
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.copilot.salvage_alerts_enabled = enabled;
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            "Salvage-Desync-Ansagen aktiviert."
+                        } else {
+                            "Salvage-Desync-Ansagen stummgeschaltet."
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::SetResponseLength { length } => {
+            let clean = crate::config::normalize_response_length(&length);
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.copilot.response_length = clean.clone();
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    let label = match clean.as_str() {
+                        "short" => "Kurz (1–2 Sätze)",
+                        "detailed" => "Ausführlich (4–8 Sätze)",
+                        _ => "Normal (2–5 Sätze)",
+                    };
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        format!("Antwortlänge auf '{label}' gesetzt."),
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
         ClientCommand::SetTtsEnabled { enabled } => {
             let tts_snapshot_cfg;
             let res = {
@@ -1043,20 +1328,35 @@ fn handle_client_command(
                 Ok(safe) => {
                     ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
                     if enabled {
-                        ctx.update_tts_status(|st| {
-                            st.enabled = true;
-                            if st.state == "idle" {
-                                st.state = "loading".into();
-                                st.detail =
-                                    format!("Lade Pocket TTS ({})…", tts_snapshot_cfg.language);
-                            }
-                        });
-                        let _ = ctx.tts_tx.send(TtsJob::Preload {
-                            language: tts_snapshot_cfg.language,
-                            voice: tts_snapshot_cfg.voice,
-                            quantize: tts_snapshot_cfg.quantize,
-                            threads: tts_snapshot_cfg.threads,
-                        });
+                        if tts_snapshot_cfg.should_use_google_cloud() {
+                            ctx.update_tts_status(|st| {
+                                st.enabled = true;
+                                st.active_backend = "google_cloud".into();
+                                st.state = "ready".into();
+                                st.google_voice = tts_snapshot_cfg.google_voice.clone();
+                                st.google_char_cap = tts_snapshot_cfg.google_monthly_char_cap;
+                                st.detail = format!(
+                                    "Bereit (Google Cloud · {})",
+                                    short_voice_label(&tts_snapshot_cfg.google_voice)
+                                );
+                            });
+                        } else {
+                            ctx.update_tts_status(|st| {
+                                st.enabled = true;
+                                st.active_backend = "pocket".into();
+                                if st.state == "idle" {
+                                    st.state = "loading".into();
+                                    st.detail =
+                                        format!("Lade Pocket TTS ({})…", tts_snapshot_cfg.language);
+                                }
+                            });
+                            let _ = ctx.tts_tx.send(TtsJob::Preload {
+                                language: tts_snapshot_cfg.language,
+                                voice: tts_snapshot_cfg.voice,
+                                quantize: tts_snapshot_cfg.quantize,
+                                threads: tts_snapshot_cfg.threads,
+                            });
+                        }
                     } else {
                         ctx.stop_tts_playback();
                         ctx.update_tts_status(|st| {
@@ -1290,17 +1590,28 @@ fn handle_client_command(
             });
             ctx.broadcast_debug_metrics();
             if speak && !normalized.trim().is_empty() {
+                let cloud_text = {
+                    let pron = ctx.pron.lock().unwrap_or_else(|e| e.into_inner());
+                    pron.normalize_for_cloud_tts(&text)
+                };
                 let tts_cfg = ctx
                     .config
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .tts
                     .clone();
+                let use_google_cloud = tts_cfg.should_use_google_cloud();
                 let generation = ctx.tts_generation.load(Ordering::SeqCst);
                 let _ = ctx.tts_tx.send(TtsJob::Speak {
                     generation,
                     original_text: text,
                     normalized_text: normalized.clone(),
+                    cloud_text,
+                    use_google_cloud,
+                    google_api_key: tts_cfg.google_api_key,
+                    google_voice: tts_cfg.google_voice,
+                    google_speaking_rate: tts_cfg.google_speaking_rate,
+                    google_monthly_char_cap: tts_cfg.google_monthly_char_cap,
                     voice: tts_cfg.voice,
                     language: tts_cfg.language,
                     quantize: tts_cfg.quantize,
@@ -1348,6 +1659,264 @@ fn handle_client_command(
         ClientCommand::UpdateConfig { patch } => {
             let (ok, msg) = apply_config_patch(ctx, patch);
             send_ack(ctx, client_tx, ok, msg);
+        }
+        ClientCommand::SetControlsEnabled { enabled } => {
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.controls.enabled = enabled;
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            "Schiffssteuerung aktiviert."
+                        } else {
+                            "Schiffssteuerung deaktiviert."
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::SetControlsDryRun { enabled } => {
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.controls.dry_run = enabled;
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            "Dry-Run-Modus aktiviert (nur Simulation)."
+                        } else {
+                            "Dry-Run-Modus deaktiviert (Live-Eingaben aktiv)."
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::SetControlsRequirePilotSeat { enabled } => {
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.controls.require_pilot_seat = enabled;
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            "Pilotensitz-Guard aktiviert."
+                        } else {
+                            "Pilotensitz-Guard deaktiviert."
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::SetControlsBlockDangerous { enabled } => {
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.controls.block_dangerous = enabled;
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            "Sperre für gefährliche Befehle aktiviert."
+                        } else {
+                            "WARNUNG: Sperre für gefährliche Befehle deaktiviert."
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::SetControlsBackend { backend } => {
+            let clean = crate::input::normalize_backend_pref(&backend);
+            let res = update_and_save_config(ctx, |cfg| {
+                cfg.controls.backend = clean.clone();
+            });
+            match res {
+                Ok(safe) => {
+                    ctx.controls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_backend_pref(&clean);
+                    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+                    ctx.broadcast_controls();
+                    send_ack(ctx, client_tx, true, format!("Input-Backend auf '{clean}' gesetzt."));
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("Speicherfehler: {e}")),
+            }
+        }
+        ClientCommand::ControlTrigger {
+            action_id,
+            repeat,
+            delay_ms,
+        } => {
+            let clamped_delay = delay_ms.clamp(0, 10_000);
+            if clamped_delay > 0 {
+                let ctx_bg = ctx.clone();
+                let id_clone = action_id.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(clamped_delay));
+                    let cfg = ctx_bg.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let state = ctx_bg
+                        .parser
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state
+                        .clone();
+                    let _ = ctx_bg.execute_ship_commands(
+                        &cfg,
+                        &state,
+                        &[ShipCommandCall {
+                            action_id: id_clone,
+                            repeat,
+                        }],
+                        "gui",
+                    );
+                });
+                send_ack(
+                    ctx,
+                    client_tx,
+                    true,
+                    format!("Aktion '{action_id}' wird in {clamped_delay} ms ausgelöst…"),
+                );
+            } else {
+                let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let state = ctx
+                    .parser
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state
+                    .clone();
+                let results = ctx.execute_ship_commands(
+                    &cfg,
+                    &state,
+                    &[ShipCommandCall { action_id, repeat }],
+                    "ctl",
+                );
+                if let Some(first) = results.first() {
+                    send_ack(ctx, client_tx, first.ok, first.message.clone());
+                } else {
+                    send_ack(ctx, client_tx, false, "Keine Aktion ausgeführt.");
+                }
+            }
+        }
+        ClientCommand::ControlUpsertAction {
+            id,
+            name,
+            category,
+            description,
+            keys,
+            phrases,
+            enabled,
+            dangerous,
+        } => {
+            let res = {
+                let mut ctrl = ctx.controls.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.upsert_action(
+                    id,
+                    name,
+                    category,
+                    description,
+                    keys,
+                    phrases,
+                    enabled,
+                    dangerous,
+                )
+            };
+            match res {
+                Ok(action) => {
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        format!("Aktion '{}' ({}) gespeichert.", action.name, action.keys),
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("{e}")),
+            }
+        }
+        ClientCommand::ControlSetActionEnabled { action_id, enabled } => {
+            let res = {
+                let mut ctrl = ctx.controls.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.set_action_enabled(&action_id, enabled)
+            };
+            match res {
+                Ok(()) => {
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        if enabled {
+                            format!("Aktion '{action_id}' aktiviert.")
+                        } else {
+                            format!("Aktion '{action_id}' deaktiviert.")
+                        },
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("{e}")),
+            }
+        }
+        ClientCommand::ControlDeleteAction { action_id } => {
+            let res = {
+                let mut ctrl = ctx.controls.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.delete_action(&action_id)
+            };
+            match res {
+                Ok(()) => {
+                    ctx.broadcast_controls();
+                    send_ack(ctx, client_tx, true, format!("Aktion '{action_id}' gelöscht."));
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("{e}")),
+            }
+        }
+        ClientCommand::ControlResetAction { action_id } => {
+            let res = {
+                let mut ctrl = ctx.controls.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.reset_action(&action_id)
+            };
+            match res {
+                Ok(()) => {
+                    ctx.broadcast_controls();
+                    send_ack(
+                        ctx,
+                        client_tx,
+                        true,
+                        format!("Aktion '{action_id}' auf Standard zurückgesetzt."),
+                    );
+                }
+                Err(e) => send_ack(ctx, client_tx, false, format!("{e}")),
+            }
+        }
+        ClientCommand::ControlClearAudit => {
+            ctx.controls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_audit();
+            ctx.broadcast_controls();
+            send_ack(ctx, client_tx, true, "Steuerungs-Protokoll geleert.");
         }
         ClientCommand::InjectLogLine { line } => {
             tracing::debug!(target: "log_parser", "InjectLogLine: {line}");
@@ -1403,6 +1972,9 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
         cfg.copilot.sarcasm_level = patch.sarcasm_level.clamp(1, 10);
         cfg.copilot.proactive_enabled = patch.proactive_enabled;
         cfg.copilot.proactive_cooldown_secs = patch.proactive_cooldown_secs;
+        cfg.copilot.salvage_alerts_enabled = patch.salvage_alerts_enabled;
+        cfg.copilot.response_length =
+            crate::config::normalize_response_length(&patch.response_length);
         cfg.copilot.custom_instructions = patch.custom_instructions;
 
         let prov = patch.llm_provider.trim().to_lowercase();
@@ -1435,6 +2007,18 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
         }
 
         cfg.tts.enabled = patch.tts_enabled;
+        cfg.tts.backend = crate::config::normalize_tts_backend(&patch.tts_backend);
+        if let Some(ref key) = patch.new_google_tts_api_key {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cfg.tts.google_api_key = trimmed.to_string();
+            }
+        }
+        if !patch.tts_google_voice.trim().is_empty() {
+            cfg.tts.google_voice = patch.tts_google_voice.trim().to_string();
+        }
+        cfg.tts.google_speaking_rate = patch.tts_google_speaking_rate.clamp(0.5, 2.0);
+        cfg.tts.google_monthly_char_cap = patch.tts_google_monthly_char_cap;
         if !patch.tts_language.trim().is_empty() {
             cfg.tts.language = patch.tts_language.trim().to_string();
         }
@@ -1445,6 +2029,13 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
         cfg.tts.quantize = patch.tts_quantize;
         cfg.tts.volume = patch.tts_volume.clamp(0.0, 2.0);
         cfg.tts.radio_beep = patch.radio_beep;
+
+        cfg.controls.enabled = patch.controls_enabled;
+        cfg.controls.backend = crate::input::normalize_backend_pref(&patch.controls_backend);
+        cfg.controls.dry_run = patch.controls_dry_run;
+        cfg.controls.require_pilot_seat = patch.controls_require_pilot_seat;
+        cfg.controls.block_dangerous = patch.controls_block_dangerous;
+        cfg.controls.test_delay_ms = patch.controls_test_delay_ms.clamp(0, 10_000);
 
         let new_log = cfg.resolved_game_log();
         let new_tts = cfg.tts.clone();
@@ -1466,7 +2057,12 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
         }
     };
 
-    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe });
+    ctx.hub.broadcast(DaemonEvent::ConfigUpdated { config: safe.clone() });
+    ctx.controls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_backend_pref(&safe.controls.backend);
+    ctx.broadcast_controls();
 
     if new_log != old_log {
         restart_log_watcher_for_path(ctx, new_log);
@@ -1480,19 +2076,42 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
             st.detail = "Deaktiviert".into();
             st.language = new_tts.language.clone();
             st.voice = new_tts.voice.clone();
+            st.google_voice = new_tts.google_voice.clone();
+            st.google_char_cap = new_tts.google_monthly_char_cap;
+            st.quantize = new_tts.quantize;
+            st.threads = new_tts.threads;
+            st.volume = new_tts.volume;
+        });
+    } else if new_tts.should_use_google_cloud() {
+        ctx.update_tts_status(|st| {
+            st.enabled = true;
+            st.active_backend = "google_cloud".into();
+            st.state = "ready".into();
+            st.detail = format!(
+                "Bereit (Google Cloud · {})",
+                short_voice_label(&new_tts.google_voice)
+            );
+            st.language = new_tts.language.clone();
+            st.voice = new_tts.voice.clone();
+            st.google_voice = new_tts.google_voice.clone();
+            st.google_char_cap = new_tts.google_monthly_char_cap;
             st.quantize = new_tts.quantize;
             st.threads = new_tts.threads;
             st.volume = new_tts.volume;
         });
     } else if !old_tts.enabled
+        || old_tts.should_use_google_cloud()
         || new_tts.language != old_tts.language
         || new_tts.quantize != old_tts.quantize
         || new_tts.threads != old_tts.threads
     {
         ctx.update_tts_status(|st| {
             st.enabled = true;
+            st.active_backend = "pocket".into();
             st.language = new_tts.language.clone();
             st.voice = new_tts.voice.clone();
+            st.google_voice = new_tts.google_voice.clone();
+            st.google_char_cap = new_tts.google_monthly_char_cap;
             st.quantize = new_tts.quantize;
             st.threads = new_tts.threads;
             st.volume = new_tts.volume;
@@ -1506,7 +2125,10 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
     } else if new_tts.voice != old_tts.voice {
         ctx.update_tts_status(|st| {
             st.enabled = true;
+            st.active_backend = "pocket".into();
             st.voice = new_tts.voice.clone();
+            st.google_voice = new_tts.google_voice.clone();
+            st.google_char_cap = new_tts.google_monthly_char_cap;
             st.volume = new_tts.volume;
         });
         let _ = ctx.tts_tx.send(TtsJob::PreloadVoice {
@@ -1515,6 +2137,9 @@ fn apply_config_patch(ctx: &Arc<DaemonCtx>, patch: ConfigPatch) -> (bool, String
     } else {
         ctx.update_tts_status(|st| {
             st.enabled = true;
+            st.active_backend = "pocket".into();
+            st.google_voice = new_tts.google_voice.clone();
+            st.google_char_cap = new_tts.google_monthly_char_cap;
             st.volume = new_tts.volume;
         });
     }
@@ -1663,7 +2288,7 @@ fn event_display_label(kind: &str) -> &'static str {
         "game_crash" => "Crash",
         "game_quit" => "Spielende",
         "session_start" => "Session",
-        "ship_enter" | "ship_exit" => "Schiff",
+        "ship_enter" | "ship_exit" | "ship_board" | "ship_leave" => "Schiff",
         "quantum_target" | "quantum_arrived" => "Quantum",
         "location_change" => "Standort",
         "emergency_respawn" | "respawn_location" => "Respawn",
@@ -1695,7 +2320,7 @@ fn process_game_event(ctx: &Arc<DaemonCtx>, ev: GameEvent, allow_proactive: bool
         let mut fleet = ctx.fleet.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
             ev.kind.as_str(),
-            "ship_enter" | "ship_exit" | "quantum_target"
+            "ship_enter" | "ship_exit" | "ship_board" | "quantum_target"
         ) && !cur_ship.is_empty()
             && cur_ship != "Zu Fuß / Unbekannt"
         {
@@ -1754,13 +2379,19 @@ fn process_game_event(ctx: &Arc<DaemonCtx>, ev: GameEvent, allow_proactive: bool
     ctx.broadcast_debug_metrics();
 
     if allow_proactive && ev.proactive {
-        let proactive_enabled = ctx
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .copilot
-            .proactive_enabled;
-        if proactive_enabled {
+        let (proactive_enabled, salvage_alerts_enabled) = {
+            let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                cfg.copilot.proactive_enabled,
+                cfg.copilot.salvage_alerts_enabled,
+            )
+        };
+        if ev.kind == "salvage_stolen" && !salvage_alerts_enabled {
+            tracing::debug!(
+                target: "log_parser",
+                "Salvage-Desync-Ansage übersprungen (Salvage-Warnungen deaktiviert)"
+            );
+        } else if proactive_enabled {
             let ctx_bg = ctx.clone();
             thread::spawn(move || handle_proactive_event(ctx_bg, ev, state));
         }
@@ -1812,46 +2443,65 @@ fn handle_text_prompt(ctx: Arc<DaemonCtx>, text: String) {
         .clone();
 
     let tts_enabled = cfg.tts.enabled;
+    let tool_spec = ctx.build_tool_spec(&cfg);
     let mut first_sentence_ms: Option<u64> = None;
     let t_req = std::time::Instant::now();
 
     let (reply, dbg) = {
         let mut brain = ctx.brain.lock().unwrap_or_else(|e| e.into_inner());
-        let reply = brain.ask_text_stream(&cfg, &text, &state, |sentence| {
-            if first_sentence_ms.is_none() {
-                first_sentence_ms = Some(t_req.elapsed().as_millis() as u64);
-            }
-            if tts_enabled {
-                ctx.enqueue_speak(sentence);
-            }
-        });
+        let reply = brain.ask_text_stream_with_tools(
+            &cfg,
+            &text,
+            &state,
+            tool_spec.as_ref(),
+            |sentence| {
+                if first_sentence_ms.is_none() {
+                    first_sentence_ms = Some(t_req.elapsed().as_millis() as u64);
+                }
+                if tts_enabled {
+                    ctx.enqueue_speak(sentence);
+                }
+            },
+            |cmds| ctx.execute_ship_commands(&cfg, &state, cmds, "llm"),
+        );
         (reply, brain.debug.clone())
     };
     *ctx.brain_debug.lock().unwrap_or_else(|e| e.into_inner()) = dbg;
 
     if let Some(err) = reply.error {
-        tracing::error!(target: "brain", "Gemini Text-Fehler: {err}");
-        ctx.push_chat("error", &cfg.copilot.name, err, String::new());
-    } else if !reply.speech.trim().is_empty() {
-        let first_s = first_sentence_ms.unwrap_or(reply.latency_ms);
-        tracing::info!(
-            target: "brain",
-            "Gemini Stream ({}, TTFT {} ms, 1. Satz {} ms, Total {} ms): {}",
-            reply.model,
-            reply.ttft_ms,
-            first_s,
-            reply.latency_ms,
-            reply.speech
-        );
-        ctx.push_chat(
-            "copilot",
-            &cfg.copilot.name,
-            reply.speech.clone(),
-            format!(
-                "{} · TTFT {} ms · Total {} ms",
-                reply.model, reply.ttft_ms, reply.latency_ms
-            ),
-        );
+        tracing::error!(target: "brain", "KI Text-Fehler: {err}");
+        if !ctx.try_local_control_fallback(&cfg, &state, &text) {
+            ctx.push_chat("error", &cfg.copilot.name, err, String::new());
+        }
+    } else {
+        ctx.note_dangerous_attempt_if_unlogged(&cfg, &text, "llm", &reply.executed_tools);
+        if !reply.speech.trim().is_empty() {
+            let first_s = first_sentence_ms.unwrap_or(reply.latency_ms);
+            tracing::info!(
+                target: "brain",
+                "LLM Stream ({}, TTFT {} ms, 1. Satz {} ms, Total {} ms, Tools: {:?}): {}",
+                reply.model,
+                reply.ttft_ms,
+                first_s,
+                reply.latency_ms,
+                reply.executed_tools,
+                reply.speech
+            );
+            let tool_suffix = if reply.executed_tools.is_empty() {
+                String::new()
+            } else {
+                format!(" · Tools: {}", reply.executed_tools.len())
+            };
+            ctx.push_chat(
+                "copilot",
+                &cfg.copilot.name,
+                reply.speech.clone(),
+                format!(
+                    "{} · TTFT {} ms · Total {} ms{tool_suffix}",
+                    reply.model, reply.ttft_ms, reply.latency_ms
+                ),
+            );
+        }
     }
     ctx.broadcast_debug_metrics();
 }
@@ -1866,56 +2516,80 @@ fn handle_audio_prompt(ctx: Arc<DaemonCtx>, wav_bytes: Vec<u8>) {
         .clone();
 
     let tts_enabled = cfg.tts.enabled;
+    let tool_spec = ctx.build_tool_spec(&cfg);
     let mut first_sentence_ms: Option<u64> = None;
     let t_req = std::time::Instant::now();
 
     let (reply, dbg) = {
         let mut brain = ctx.brain.lock().unwrap_or_else(|e| e.into_inner());
-        let reply = brain.ask_audio_stream(&cfg, &wav_bytes, &state, |sentence| {
-            if first_sentence_ms.is_none() {
-                first_sentence_ms = Some(t_req.elapsed().as_millis() as u64);
-            }
-            if tts_enabled {
-                ctx.enqueue_speak(sentence);
-            }
-        });
+        let reply = brain.ask_audio_stream_with_tools(
+            &cfg,
+            &wav_bytes,
+            &state,
+            tool_spec.as_ref(),
+            |sentence| {
+                if first_sentence_ms.is_none() {
+                    first_sentence_ms = Some(t_req.elapsed().as_millis() as u64);
+                }
+                if tts_enabled {
+                    ctx.enqueue_speak(sentence);
+                }
+            },
+            |cmds| ctx.execute_ship_commands(&cfg, &state, cmds, "llm"),
+        );
         (reply, brain.debug.clone())
     };
     *ctx.brain_debug.lock().unwrap_or_else(|e| e.into_inner()) = dbg;
 
+    let pilot_label = if cfg.pilot.name.trim().is_empty() {
+        "Pilot"
+    } else {
+        cfg.pilot.name.trim()
+    };
+
     if let Some(err) = reply.error {
-        tracing::error!(target: "brain", "Gemini Audio-Fehler: {err}");
+        tracing::error!(target: "brain", "KI Audio-Fehler: {err}");
+        let tr = reply.transcript.trim().to_string();
+        if !tr.is_empty() {
+            ctx.push_chat("pilot", pilot_label, tr.clone(), "PTT".to_string());
+            if ctx.try_local_control_fallback(&cfg, &state, &tr) {
+                ctx.broadcast_debug_metrics();
+                return;
+            }
+        }
         ctx.push_chat("error", &cfg.copilot.name, err, String::new());
     } else {
-        let pilot_label = if cfg.pilot.name.trim().is_empty() {
-            "Pilot"
-        } else {
-            cfg.pilot.name.trim()
-        };
         let transcript = if reply.transcript.trim().is_empty() {
             "[Sprachnachricht]".to_string()
         } else {
             reply.transcript.trim().to_string()
         };
-        ctx.push_chat("pilot", pilot_label, transcript, "PTT".to_string());
+        ctx.push_chat("pilot", pilot_label, transcript.clone(), "PTT".to_string());
+        ctx.note_dangerous_attempt_if_unlogged(&cfg, &transcript, "llm", &reply.executed_tools);
 
         if !reply.speech.trim().is_empty() {
             let first_s = first_sentence_ms.unwrap_or(reply.latency_ms);
             tracing::info!(
                 target: "brain",
-                "Gemini PTT-Stream ({}, TTFT {} ms, 1. Satz {} ms, Total {} ms): {}",
+                "LLM PTT-Stream ({}, TTFT {} ms, 1. Satz {} ms, Total {} ms, Tools: {:?}): {}",
                 reply.model,
                 reply.ttft_ms,
                 first_s,
                 reply.latency_ms,
+                reply.executed_tools,
                 reply.speech
             );
+            let tool_suffix = if reply.executed_tools.is_empty() {
+                String::new()
+            } else {
+                format!(" · Tools: {}", reply.executed_tools.len())
+            };
             ctx.push_chat(
                 "copilot",
                 &cfg.copilot.name,
                 reply.speech.clone(),
                 format!(
-                    "{} · TTFT {} ms · Total {} ms",
+                    "{} · TTFT {} ms · Total {} ms{tool_suffix}",
                     reply.model, reply.ttft_ms, reply.latency_ms
                 ),
             );
@@ -1930,7 +2604,9 @@ fn handle_proactive_event(
     state: crate::log_parser::ShipState,
 ) {
     let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if !cfg.copilot.proactive_enabled {
+    if !cfg.copilot.proactive_enabled
+        || (ev.kind == "salvage_stolen" && !cfg.copilot.salvage_alerts_enabled)
+    {
         return;
     }
     let tts_enabled = cfg.tts.enabled;
@@ -2075,6 +2751,8 @@ fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) -> thread::
         .name("cora-tts".into())
         .spawn(move || {
             let mut engine: Option<PocketEngine> = None;
+            let google_client = GoogleCloudTtsClient::new();
+            let mut google_usage = MonthlyUsageTracker::new(ctx.base_dir.join("tts_usage.json"));
 
             let ensure_engine = |engine: &mut Option<PocketEngine>,
                                  ctx: &DaemonCtx,
@@ -2246,6 +2924,12 @@ fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) -> thread::
                         generation,
                         original_text,
                         normalized_text,
+                        cloud_text,
+                        use_google_cloud,
+                        google_api_key,
+                        google_voice,
+                        google_speaking_rate,
+                        google_monthly_char_cap,
                         voice,
                         language,
                         quantize,
@@ -2262,6 +2946,140 @@ fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) -> thread::
                             continue;
                         }
 
+                        let Some(audio_out) = ctx.ensure_audio_out() else {
+                            ctx.update_tts_status(|st| {
+                                st.state = "error".into();
+                                st.detail = "Kein Audio-Ausgabegerät verfügbar".into();
+                            });
+                            continue;
+                        };
+                        audio_out.set_volume(volume);
+
+                        // 1. Try Google Cloud TTS (Chirp 3: HD / Neural2 / WaveNet) when enabled & within monthly safety cap.
+                        let mut cloud_handled = false;
+                        if use_google_cloud
+                            && !google_api_key.trim().is_empty()
+                            && !cloud_text.trim().is_empty()
+                        {
+                            let char_cost = cloud_text.chars().count() as u64;
+                            if google_usage.can_spend(char_cost, google_monthly_char_cap) {
+                                let short_lbl = short_voice_label(&google_voice);
+                                ctx.update_tts_status(|st| {
+                                    st.active_backend = "google_cloud".into();
+                                    st.state = "speaking".into();
+                                    st.detail = format!("Spricht (Cloud · {short_lbl})…");
+                                    st.google_voice = google_voice.clone();
+                                    st.google_char_cap = google_monthly_char_cap;
+                                    st.volume = volume;
+                                });
+
+                                tracing::debug!(
+                                    target: "tts",
+                                    "Google Cloud TTS ({google_voice}): \"{cloud_text}\""
+                                );
+
+                                match google_client.synthesize_pcm(
+                                    &google_api_key,
+                                    &google_voice,
+                                    google_speaking_rate,
+                                    &cloud_text,
+                                ) {
+                                    Ok((pcm, sample_rate, metrics)) => {
+                                        google_usage.record_spend(char_cost);
+                                        let used_now = google_usage.chars_used();
+                                        if !ctx.stop_audio.load(Ordering::Relaxed) && !pcm.is_empty()
+                                        {
+                                            audio_out.push_mono(&pcm, sample_rate, &ctx.stop_audio);
+                                        }
+
+                                        let mut next_job_opt: Option<TtsJob> = None;
+                                        loop {
+                                            if ctx.stop_audio.load(Ordering::Relaxed) {
+                                                audio_out.clear();
+                                                break;
+                                            }
+                                            if let Ok(next_job) = rx.try_recv() {
+                                                next_job_opt = Some(next_job);
+                                                break;
+                                            }
+                                            if audio_out.buffered_samples() == 0 {
+                                                break;
+                                            }
+                                            match rx.recv_timeout(Duration::from_millis(12)) {
+                                                Ok(next_job) => {
+                                                    next_job_opt = Some(next_job);
+                                                    break;
+                                                }
+                                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                                    audio_out.wait_drained(&ctx.stop_audio);
+                                                    break;
+                                                }
+                                            }
+                                        }
+
+                                        let has_followup =
+                                            matches!(next_job_opt, Some(TtsJob::Speak { .. }));
+                                        let aborted = ctx.stop_audio.load(Ordering::Relaxed);
+                                        tracing::info!(
+                                            target: "tts",
+                                            "Google Cloud TTS {} ({short_lbl}): TTFA={}ms, Audio={}ms, RTF={:.2}x, Monat={}/{}",
+                                            if aborted { "gestoppt" } else { "fertig" },
+                                            metrics.ttfa_ms,
+                                            metrics.audio_ms,
+                                            metrics.rtf,
+                                            used_now,
+                                            google_monthly_char_cap
+                                        );
+                                        {
+                                            let mut dbg = ctx
+                                                .tts_debug
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            dbg.last_original = original_text.clone();
+                                            dbg.last_normalized = cloud_text.clone();
+                                            dbg.last_metrics = Some(metrics);
+                                        }
+                                        ctx.update_tts_status(|st| {
+                                            st.active_backend = "google_cloud".into();
+                                            st.google_voice = google_voice.clone();
+                                            st.google_chars_used = used_now;
+                                            st.google_char_cap = google_monthly_char_cap;
+                                            if !has_followup {
+                                                st.state = "ready".into();
+                                                st.detail =
+                                                    format!("Bereit (Google Cloud · {short_lbl})");
+                                            }
+                                        });
+                                        ctx.broadcast_debug_metrics();
+                                        pending_job = next_job_opt;
+                                        cloud_handled = true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            target: "tts",
+                                            "Google Cloud TTS fehlgeschlagen ({e:#}) – weiche automatisch auf lokales Pocket TTS aus"
+                                        );
+                                    }
+                                }
+                            } else {
+                                let used_now = google_usage.chars_used();
+                                tracing::warn!(
+                                    target: "tts",
+                                    "Google Cloud TTS Monats-Schutzlimit erreicht ({used_now}/{google_monthly_char_cap} Zeichen) – weiche auf lokales Pocket TTS aus"
+                                );
+                                ctx.update_tts_status(|st| {
+                                    st.google_chars_used = used_now;
+                                    st.google_char_cap = google_monthly_char_cap;
+                                });
+                            }
+                        }
+
+                        if cloud_handled {
+                            continue;
+                        }
+
+                        // 2. Local Pocket TTS path (primary when configured or seamless fallback)
                         if ensure_engine(
                             &mut engine,
                             &ctx,
@@ -2280,20 +3098,12 @@ fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) -> thread::
                             continue;
                         };
 
-                        let Some(audio_out) = ctx.ensure_audio_out() else {
-                            ctx.update_tts_status(|st| {
-                                st.state = "error".into();
-                                st.detail = "Kein Audio-Ausgabegerät verfügbar".into();
-                            });
-                            continue;
-                        };
-
                         let lang_actual = eng.language.clone();
                         let mode = if eng.quantize { "INT8" } else { "FP32" };
                         let sample_rate = eng.sample_rate();
 
-                        audio_out.set_volume(volume);
                         ctx.update_tts_status(|st| {
+                            st.active_backend = "pocket".into();
                             st.state = "speaking".into();
                             st.detail = format!("Spricht ({voice})…");
                             st.language = lang_actual.clone();

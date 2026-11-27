@@ -752,6 +752,7 @@ dependencies = [
  "half",
  "hf-hub",
  "hound",
+ "libc",
  "log",
  "ptts",
  "rand 0.9.5",

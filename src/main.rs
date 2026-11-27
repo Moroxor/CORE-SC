@@ -9,9 +9,11 @@
 mod audio;
 mod brain;
 mod config;
+mod controls;
 mod daemon;
 mod fleet;
 mod gui;
+mod input;
 mod ipc;
 mod log_parser;
 mod pronunciation;
@@ -87,6 +89,28 @@ enum CtlAction {
     StopAudio,
     /// Reset the Salvage Anti-Cheat loss counter
     ResetSalvage,
+    /// Enable or disable proactive Salvage-Desync voice alerts (`on` | `off`)
+    SalvageAlerts {
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+    /// Execute a ship control action or macro directly via the daemon (e.g. `landing_gear`)
+    Action {
+        action_id: String,
+        /// Optional repeat override (1-10)
+        #[arg(long)]
+        repeat: Option<u32>,
+        /// Optional delay in milliseconds before pressing keys
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+    },
+    /// List all available ship control actions and current input backend status
+    Actions,
+    /// Enable or disable ship input controls (`on` | `off` | `dry-run` | `live`)
+    Controls {
+        #[arg(value_parser = ["on", "off", "dry-run", "live"])]
+        mode: String,
+    },
     /// Cleanly shut down the running daemon
     Shutdown,
 }
@@ -147,8 +171,9 @@ fn ensure_daemon_started(socket_path: &Path) -> Result<()> {
 }
 
 fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
+    let list_actions_mode = matches!(action, CtlAction::Actions);
     let cmd = match action {
-        CtlAction::Status => ClientCommand::RequestSnapshot,
+        CtlAction::Status | CtlAction::Actions => ClientCommand::RequestSnapshot,
         CtlAction::PttToggle => ClientCommand::PttToggle,
         CtlAction::PttStart => ClientCommand::PttStart,
         CtlAction::PttStop => ClientCommand::PttStop,
@@ -157,6 +182,24 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
         },
         CtlAction::StopAudio => ClientCommand::StopAudio,
         CtlAction::ResetSalvage => ClientCommand::ResetSalvage,
+        CtlAction::SalvageAlerts { mode } => ClientCommand::SetSalvageAlerts {
+            enabled: mode == "on",
+        },
+        CtlAction::Action {
+            action_id,
+            repeat,
+            delay_ms,
+        } => ClientCommand::ControlTrigger {
+            action_id,
+            repeat,
+            delay_ms,
+        },
+        CtlAction::Controls { mode } => match mode.as_str() {
+            "on" => ClientCommand::SetControlsEnabled { enabled: true },
+            "off" => ClientCommand::SetControlsEnabled { enabled: false },
+            "dry-run" => ClientCommand::SetControlsDryRun { enabled: true },
+            _ => ClientCommand::SetControlsDryRun { enabled: false },
+        },
         CtlAction::Shutdown => ClientCommand::ShutdownDaemon,
     };
 
@@ -173,10 +216,36 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
             fleet,
             config,
             tts,
+            controls,
             debug,
             mic_recording,
             ..
         } => {
+            if list_actions_mode {
+                println!("=== Cora-SC Schiffssteuerung & Aktionen ===");
+                println!(
+                    "Status:   {} | Backend: {} (Pref: {}) | Dry-Run: {} | Pilotensitz-Guard: {} | Gefahr-Sperre: {}",
+                    if config.controls.enabled { "AKTIV" } else { "AUS" },
+                    controls.backend_status.active_backend,
+                    config.controls.backend,
+                    if config.controls.dry_run { "AN" } else { "aus" },
+                    if config.controls.require_pilot_seat { "AN" } else { "aus" },
+                    if config.controls.block_dangerous { "AN" } else { "AUS" },
+                );
+                println!("Detail:   {}", controls.backend_status.detail);
+                println!();
+                for a in &controls.actions {
+                    println!(
+                        "  [{}] {:<22} {:<26} {:<18} {}",
+                        if a.enabled { "x" } else { " " },
+                        a.id,
+                        a.name,
+                        format!("[{}]", a.keys),
+                        a.category
+                    );
+                }
+                return Ok(());
+            }
             println!("=== Cora-SC Daemon Status ===");
             println!(
                 "Daemon:   PID {} (seit {}) | Clients: {} | IPC RX/TX: {}/{}",
@@ -192,10 +261,16 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
                 config.resolved_game_log, debug.parsed_lines, debug.matched_events
             );
             println!(
-                "Co-Pilot: {} (Sarkasmus {}/10, Proaktiv: {}, Provider: {}, OpenAI/Groq: {}, Gemini: {})",
+                "Co-Pilot: {} (Sarkasmus {}/10, Länge: {}, Proaktiv: {}, Salvage-Ansage: {}, Provider: {}, OpenAI/Groq: {}, Gemini: {})",
                 config.copilot.name,
                 config.copilot.sarcasm_level,
+                config.copilot.response_length,
                 if config.copilot.proactive_enabled {
+                    "an"
+                } else {
+                    "aus"
+                },
+                if config.copilot.salvage_alerts_enabled {
                     "an"
                 } else {
                     "aus"
@@ -209,9 +284,27 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
                 if config.has_api_key { "bereit" } else { "kein Key" }
             );
             println!(
-                "TTS:      {} [{}] ({} · {} · {} · {}T · {:.0}%) — {}",
+                "Steuerung:{} | Backend: {} ({}) | Dry-Run: {} | Pilotensitz: {} | Gefahr-Sperre: {} | {} Aktionen",
+                if config.controls.enabled { "aktiv" } else { "aus" },
+                controls.backend_status.active_backend,
+                controls.backend_status.detail,
+                if config.controls.dry_run { "an" } else { "aus" },
+                if config.controls.require_pilot_seat { "an" } else { "aus" },
+                if config.controls.block_dangerous { "an" } else { "aus" },
+                controls.actions.len()
+            );
+            println!(
+                "TTS:      {} [{}] (Backend: {} · Cloud: {} [{}/{} Zeichen] · Lokal: {} · {} · {} · {}T · {:.0}%) — {}",
                 if tts.enabled { "aktiv" } else { "aus" },
                 tts.state,
+                if tts.active_backend.is_empty() {
+                    config.tts.backend.as_str()
+                } else {
+                    tts.active_backend.as_str()
+                },
+                crate::tts::google_cloud::short_voice_label(&config.tts.google_voice),
+                tts.google_chars_used,
+                tts.google_char_cap,
                 tts.language,
                 tts.voice,
                 if tts.quantize { "INT8" } else { "FP32" },

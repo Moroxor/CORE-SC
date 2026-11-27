@@ -6,7 +6,12 @@ Ein **100 % Read-Only** KI-Bordcomputer für Star Citizen (Linux & Windows) — 
 
 ## Highlights
 
-- **100 % Read-Only & EAC-sicher:** Liest ausschließlich Star Citizens `Game.log` (inkl. `logbackups/` für die Flottenerkennung). Kein Memory-Reading, kein Process-Injection, keine Eingabe-Simulation, kein In-Game-Overlay-Hook — vollständig Easy-Anti-Cheat-konform.
+- **EAC-saubere Architektur:** Telemetrie liest ausschließlich Star Citizens `Game.log` (inkl. `logbackups/` für die Flottenerkennung) — kein Memory-Reading, keine Process-Injection, kein In-Game-Overlay-Hook. Optionale Schiffssteuerung erfolgt sauber über das Betriebssystem (Linux Wayland natives `/dev/uinput` + `ydotool`-Fallback + Dry-Run-Modus).
+- **Optionale Sprachbefehle & LLM-Tool-Calling (`controls.toml`):**
+  - **Primär per LLM Tool-Calling** (OpenAI/Groq **und** Google Gemini) für natürliche & kombinierte Cockpit-Befehle (*„Fahrwerk raus, Landeerlaubnis holen und Schilde nach vorne“*).
+  - **Lokaler Offline-Fast-Path als Fallback:** Sollte das LLM nicht erreichbar sein, greift automatisch ein lokaler Phrasen-Matcher mit direkter Pocket-TTS-Bestätigung.
+  - **Natives persistentes `/dev/uinput`-Keyboard** unter Linux Wayland (0 externe Daemons, <1 ms Latenz, exakte Hold-Zeiten & mehrstufige Makros) mit `ydotool`-Fallback und Dry-Run-Modus; erweiterbar für Windows `SendInput`.
+  - **Sicherheits-Guards & Audit-Log:** Gefährliche Befehle (Self-Destruct, Eject, Exit Seat, `Backspace`, `LAlt+Y`) werden standardmäßig blockiert und lückenlos protokolliert; Master-Schalter, Dry-Run und optionaler Pilotensitz-Check sind direkt im Tab **Steuerung** und in der Topbar umschaltbar.
 - **Single-Binary Rust (`cora-sc`):** Null Python, null PyTorch, null Electron/WebView. Alle Komponenten — Log-Parser, Flottengedächtnis, Multi-Provider-LLM-Client (Groq/OpenAI/Ollama + Gemini), Audio-I/O (`cpal`), GUI (`eframe`/`egui`) und TTS-Engine — stecken in einer kompakten nativen Binary.
 - **Eingebettete Kyutai Pocket TTS v4.0.1 Engine (`xn-ptts`):**
   - Reines Rust auf der CPU mit **AVX2-INT8-Quantisierung** (`x86-64-v3`) — **0 MB VRAM**.

@@ -9,6 +9,7 @@
 //!   ONLY when a real `DaemonEvent` or connection-state change arrives.
 
 use crate::config::{AppConfig, SafeConfig};
+use crate::controls::{ControlAuditEntry, ControlsSnapshot, ShipAction};
 use crate::fleet::FleetSnapshot;
 use crate::ipc::{
     ChatEntry, ClientCommand, ConfigPatch, DaemonEvent, DebugLogEntry, DebugSnapshot, IpcStream,
@@ -217,6 +218,7 @@ fn subtle_button(text: &str) -> egui::Button<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Cockpit,
+    Controls,
     Fleet,
     Events,
     Pronunciation,
@@ -264,6 +266,8 @@ struct SettingsForm {
     sarcasm_level: u8,
     proactive_enabled: bool,
     proactive_cooldown_secs: u64,
+    salvage_alerts_enabled: bool,
+    response_length: String,
     custom_instructions: String,
     llm_provider: String,
     new_api_key: String,
@@ -273,12 +277,23 @@ struct SettingsForm {
     openai_stt_model: String,
     new_openai_api_key: String,
     tts_enabled: bool,
+    tts_backend: String,
+    new_google_tts_api_key: String,
+    tts_google_voice: String,
+    tts_google_speaking_rate: f32,
+    tts_google_monthly_char_cap: u64,
     tts_language: String,
     tts_voice: String,
     tts_threads: usize,
     tts_quantize: bool,
     tts_volume: f32,
     radio_beep: bool,
+    controls_enabled: bool,
+    controls_backend: String,
+    controls_dry_run: bool,
+    controls_require_pilot_seat: bool,
+    controls_block_dangerous: bool,
+    controls_test_delay_ms: u64,
 }
 
 impl SettingsForm {
@@ -290,6 +305,8 @@ impl SettingsForm {
             sarcasm_level: cfg.copilot.sarcasm_level.clamp(1, 10),
             proactive_enabled: cfg.copilot.proactive_enabled,
             proactive_cooldown_secs: cfg.copilot.proactive_cooldown_secs,
+            salvage_alerts_enabled: cfg.copilot.salvage_alerts_enabled,
+            response_length: cfg.copilot.response_length.clone(),
             custom_instructions: cfg.copilot.custom_instructions.clone(),
             llm_provider: cfg.llm_provider.clone(),
             new_api_key: String::new(),
@@ -299,12 +316,23 @@ impl SettingsForm {
             openai_stt_model: cfg.openai_stt_model.clone(),
             new_openai_api_key: String::new(),
             tts_enabled: cfg.tts.enabled,
+            tts_backend: cfg.tts.backend.clone(),
+            new_google_tts_api_key: String::new(),
+            tts_google_voice: cfg.tts.google_voice.clone(),
+            tts_google_speaking_rate: cfg.tts.google_speaking_rate.clamp(0.5, 2.0),
+            tts_google_monthly_char_cap: cfg.tts.google_monthly_char_cap,
             tts_language: cfg.tts.language.clone(),
             tts_voice: cfg.tts.voice.clone(),
             tts_threads: cfg.tts.threads.clamp(1, 8),
             tts_quantize: cfg.tts.quantize,
             tts_volume: cfg.tts.volume.clamp(0.0, 2.0),
             radio_beep: cfg.tts.radio_beep,
+            controls_enabled: cfg.controls.enabled,
+            controls_backend: cfg.controls.backend.clone(),
+            controls_dry_run: cfg.controls.dry_run,
+            controls_require_pilot_seat: cfg.controls.require_pilot_seat,
+            controls_block_dangerous: cfg.controls.block_dangerous,
+            controls_test_delay_ms: cfg.controls.test_delay_ms.clamp(0, 10_000),
         }
     }
 
@@ -317,6 +345,7 @@ impl SettingsForm {
             .collect();
         let trimmed_key = self.new_api_key.trim();
         let trimmed_openai_key = self.new_openai_api_key.trim();
+        let trimmed_google_tts_key = self.new_google_tts_api_key.trim();
         ConfigPatch {
             pilot_name: self.pilot_name.trim().to_string(),
             game_log: self.game_log.trim().to_string(),
@@ -324,6 +353,8 @@ impl SettingsForm {
             sarcasm_level: self.sarcasm_level.clamp(1, 10),
             proactive_enabled: self.proactive_enabled,
             proactive_cooldown_secs: self.proactive_cooldown_secs,
+            salvage_alerts_enabled: self.salvage_alerts_enabled,
+            response_length: self.response_length.clone(),
             custom_instructions: self.custom_instructions.clone(),
             llm_provider: self.llm_provider.clone(),
             new_api_key: if trimmed_key.is_empty() {
@@ -341,12 +372,27 @@ impl SettingsForm {
                 Some(trimmed_openai_key.to_string())
             },
             tts_enabled: self.tts_enabled,
+            tts_backend: self.tts_backend.clone(),
+            new_google_tts_api_key: if trimmed_google_tts_key.is_empty() {
+                None
+            } else {
+                Some(trimmed_google_tts_key.to_string())
+            },
+            tts_google_voice: self.tts_google_voice.trim().to_string(),
+            tts_google_speaking_rate: self.tts_google_speaking_rate.clamp(0.5, 2.0),
+            tts_google_monthly_char_cap: self.tts_google_monthly_char_cap,
             tts_language: self.tts_language.clone(),
             tts_voice: self.tts_voice.clone(),
             tts_threads: self.tts_threads.clamp(1, 8),
             tts_quantize: self.tts_quantize,
             tts_volume: self.tts_volume.clamp(0.0, 2.0),
             radio_beep: self.radio_beep,
+            controls_enabled: self.controls_enabled,
+            controls_backend: self.controls_backend.clone(),
+            controls_dry_run: self.controls_dry_run,
+            controls_require_pilot_seat: self.controls_require_pilot_seat,
+            controls_block_dangerous: self.controls_block_dangerous,
+            controls_test_delay_ms: self.controls_test_delay_ms.clamp(0, 10_000),
         }
     }
 }
@@ -543,6 +589,7 @@ struct CockpitApp {
     chat: VecDeque<ChatEntry>,
     user_pron_rules: Vec<PronRule>,
     builtin_pron_rules: Vec<PronRule>,
+    controls: ControlsSnapshot,
     debug: DebugSnapshot,
     debug_logs: VecDeque<DebugLogEntry>,
     paused_debug_logs: VecDeque<DebugLogEntry>,
@@ -552,7 +599,19 @@ struct CockpitApp {
     // Tab 1: Cockpit inputs
     chat_input: String,
 
-    // Tab 2: Fleet inputs
+    // Tab 2: Controls (Steuerung) inputs
+    ctrl_filter: String,
+    ctrl_category_filter: String,
+    ctrl_edit_id: String,
+    ctrl_edit_name: String,
+    ctrl_edit_category: String,
+    ctrl_edit_description: String,
+    ctrl_edit_keys: String,
+    ctrl_edit_phrases: String,
+    ctrl_edit_enabled: bool,
+    ctrl_edit_dangerous: bool,
+
+    // Tab 3: Fleet inputs
     fleet_add_input: String,
 
     // Tab 4: Pronunciation inputs & results
@@ -603,12 +662,23 @@ impl CockpitApp {
             chat: VecDeque::with_capacity(64),
             user_pron_rules: Vec::new(),
             builtin_pron_rules: Vec::new(),
+            controls: ControlsSnapshot::default(),
             debug: DebugSnapshot::default(),
             debug_logs: VecDeque::with_capacity(256),
             paused_debug_logs: VecDeque::new(),
             mic_recording: false,
             mic_rms: 0.0,
             chat_input: String::new(),
+            ctrl_filter: String::new(),
+            ctrl_category_filter: String::new(),
+            ctrl_edit_id: String::new(),
+            ctrl_edit_name: String::new(),
+            ctrl_edit_category: "Benutzer".to_string(),
+            ctrl_edit_description: String::new(),
+            ctrl_edit_keys: String::new(),
+            ctrl_edit_phrases: String::new(),
+            ctrl_edit_enabled: true,
+            ctrl_edit_dangerous: false,
             fleet_add_input: String::new(),
             pron_test_input: DEFAULT_PRON_SAMPLE.to_string(),
             pron_test_original: String::new(),
@@ -708,6 +778,7 @@ impl CockpitApp {
                 chat,
                 user_pron_rules,
                 builtin_pron_rules,
+                controls,
                 debug,
                 debug_logs,
                 mic_recording,
@@ -729,6 +800,7 @@ impl CockpitApp {
 
                 self.user_pron_rules = user_pron_rules;
                 self.builtin_pron_rules = builtin_pron_rules;
+                self.controls = controls;
                 self.debug = debug;
 
                 self.debug_logs.clear();
@@ -789,6 +861,22 @@ impl CockpitApp {
             } => {
                 self.pron_test_original = original;
                 self.pron_test_normalized = normalized;
+            }
+            DaemonEvent::ControlsUpdated { controls } => {
+                self.controls = controls;
+            }
+            DaemonEvent::ControlAuditAdded { entry } => {
+                let dup = self.controls.audit_log.last().is_some_and(|last| {
+                    last.ts == entry.ts
+                        && last.action_id == entry.action_id
+                        && last.detail == entry.detail
+                });
+                if !dup {
+                    if self.controls.audit_log.len() >= 120 {
+                        self.controls.audit_log.remove(0);
+                    }
+                    self.controls.audit_log.push(entry);
+                }
             }
             DaemonEvent::DebugLogAdded { entry } => {
                 if self.debug_logs_paused {
@@ -898,6 +986,7 @@ impl eframe::App for CockpitApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 Tab::Cockpit => self.render_cockpit_chat(ui),
+                Tab::Controls => self.render_controls_tab(ui),
                 Tab::Fleet => self.render_fleet_tab(ui),
                 Tab::Events => self.render_events_tab(ui),
                 Tab::Pronunciation => self.render_pronunciation_tab(ui),
@@ -972,12 +1061,28 @@ impl CockpitApp {
                         enabled: proactive_on,
                     });
                 }
+
+                let mut controls_on = self.config.controls.enabled;
+                if ui
+                    .add_enabled(
+                        self.connected,
+                        egui::Checkbox::new(&mut controls_on, "Steuerung"),
+                    )
+                    .on_hover_text("Schiffssteuerung per Sprachbefehl & LLM Tool-Calling ein-/ausschalten")
+                    .changed()
+                {
+                    self.config.controls.enabled = controls_on;
+                    self.settings_form.controls_enabled = controls_on;
+                    self.send_cmd(ClientCommand::SetControlsEnabled {
+                        enabled: controls_on,
+                    });
+                }
             });
         });
 
         ui.add_space(4.0);
 
-        // Row 1b: Live Ship, Seat, Location & TTS Status Pills
+        // Row 1b: Live Ship, Seat, Location, TTS & Controls Status Pills
         ui.horizontal_wrapped(|ui| {
             pill_badge(ui, &self.state.current_ship, ACCENT_CYAN);
             if self.state.in_pilot_seat {
@@ -993,16 +1098,31 @@ impl CockpitApp {
             if !self.tts.detail.trim().is_empty() {
                 tts_resp.on_hover_text(&self.tts.detail);
             }
+
+            // Controls status pill
+            let (ctrl_label, ctrl_color) = self.format_controls_badge();
+            let ctrl_resp = pill_badge(ui, &ctrl_label, ctrl_color);
+            if !self.controls.backend_status.detail.trim().is_empty() {
+                ctrl_resp.on_hover_text(&self.controls.backend_status.detail);
+            }
         });
 
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
 
-        // Row 2: 6 Tabs
+        // Row 2: 7 Tabs
         ui.horizontal_wrapped(|ui| {
             let tabs = [
                 (Tab::Cockpit, "Cockpit".to_string()),
+                (
+                    Tab::Controls,
+                    if self.controls.actions.is_empty() {
+                        "Steuerung".to_string()
+                    } else {
+                        format!("Steuerung ({})", self.controls.actions.len())
+                    },
+                ),
                 (
                     Tab::Fleet,
                     if self.fleet.entries.is_empty() {
@@ -1127,6 +1247,23 @@ impl CockpitApp {
         if !self.tts.enabled && !self.config.tts.enabled {
             return ("TTS: Aus".to_string(), TEXT_MUTED);
         }
+        let is_cloud = self.tts.active_backend == "google_cloud"
+            || (self.tts.active_backend.is_empty()
+                && self.config.has_google_tts_api_key
+                && self.config.tts.backend != "pocket");
+        if is_cloud {
+            let v_raw = if self.tts.google_voice.is_empty() {
+                self.config.tts.google_voice.as_str()
+            } else {
+                self.tts.google_voice.as_str()
+            };
+            let short = crate::tts::google_cloud::short_voice_label(v_raw);
+            return match self.tts.state.as_str() {
+                "speaking" => (format!("● Spricht · Cloud/{short}"), ACCENT_VIOLET),
+                "error" => ("TTS: Fehler".to_string(), COLOR_RED),
+                _ => (format!("Bereit · Cloud/{short}"), COLOR_EMERALD),
+            };
+        }
         let lang = if self.tts.language.is_empty() {
             self.config.tts.language.as_str()
         } else {
@@ -1151,6 +1288,20 @@ impl CockpitApp {
                     (format!("TTS: Standby · {lang}/{voice} · {quant}"), TEXT_MUTED)
                 }
             }
+        }
+    }
+
+    fn format_controls_badge(&self) -> (String, Color32) {
+        if !self.config.controls.enabled {
+            return ("Steuerung: Aus".to_string(), TEXT_MUTED);
+        }
+        if self.config.controls.dry_run || self.controls.backend_status.active_backend == "dry_run" {
+            return ("Steuerung: Dry-Run".to_string(), COLOR_AMBER);
+        }
+        match self.controls.backend_status.active_backend.as_str() {
+            "uinput" => ("Steuerung: uinput".to_string(), COLOR_EMERALD),
+            "ydotool" => ("Steuerung: ydotool".to_string(), ACCENT_CYAN),
+            _ => ("Steuerung: Kein Backend".to_string(), COLOR_RED),
         }
     }
 }
@@ -1281,7 +1432,7 @@ impl CockpitApp {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    // Salvage Check + inline Reset button
+                    // Salvage Check + inline Mute/Alert toggle & Reset button
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Salvage-Check")
@@ -1296,6 +1447,23 @@ impl CockpitApp {
                                 .clicked()
                             {
                                 self.send_cmd(ClientCommand::ResetSalvage);
+                            }
+                            let mut salvage_on = self.config.copilot.salvage_alerts_enabled;
+                            if ui
+                                .add_enabled(
+                                    self.connected,
+                                    egui::Checkbox::new(&mut salvage_on, "Ansage"),
+                                )
+                                .on_hover_text(
+                                    "Proaktive Warn-Ansage bei vom Server verworfenem Salvage-Material ein-/ausschalten",
+                                )
+                                .changed()
+                            {
+                                self.config.copilot.salvage_alerts_enabled = salvage_on;
+                                self.settings_form.salvage_alerts_enabled = salvage_on;
+                                self.send_cmd(ClientCommand::SetSalvageAlerts {
+                                    enabled: salvage_on,
+                                });
                             }
                         });
                     });
@@ -1504,6 +1672,23 @@ fn render_chat_entry(ui: &mut egui::Ui, entry: &ChatEntry) {
                 entry.label.as_str()
             },
         ),
+        "action" => {
+            let accent = match entry.label.as_str() {
+                "Gesperrt" => COLOR_RED,
+                "Dry-Run" => COLOR_AMBER,
+                _ => COLOR_EMERALD,
+            };
+            (
+                accent,
+                color_alpha(accent, 22),
+                color_alpha(accent, 130),
+                if entry.label.is_empty() {
+                    "Steuerung"
+                } else {
+                    entry.label.as_str()
+                },
+            )
+        }
         "error" => (
             COLOR_RED,
             Color32::from_rgb(0x26, 0x13, 0x18),
@@ -1555,7 +1740,611 @@ fn render_chat_entry(ui: &mut egui::Ui, entry: &ChatEntry) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 2: Flotte
+// Tab 2: Steuerung (Input-Backend, Sicherheits-Guards, Aktionen, Makros, Audit-Log)
+// ---------------------------------------------------------------------------
+
+impl CockpitApp {
+    fn render_controls_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("controls_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 1. Status & Safety Control Card
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        section_title(ui, "Schiffssteuerung & Input-Backend");
+                        ui.add_space(8.0);
+                        let (badge_lbl, badge_col) = self.format_controls_badge();
+                        pill_badge(ui, &badge_lbl, badge_col);
+                        if self.controls.backend_status.uinput_available {
+                            pill_badge(ui, "/dev/uinput: bereit", COLOR_EMERALD);
+                        } else {
+                            pill_badge(ui, "/dev/uinput: —", TEXT_MUTED);
+                        }
+                        if self.controls.backend_status.ydotool_available {
+                            pill_badge(ui, "ydotool: bereit", ACCENT_CYAN);
+                        } else {
+                            pill_badge(ui, "ydotool: —", TEXT_MUTED);
+                        }
+                    });
+
+                    if !self.controls.backend_status.detail.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&self.controls.backend_status.detail)
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // Instant safety & mode toggles
+                    ui.horizontal_wrapped(|ui| {
+                        let mut enabled = self.config.controls.enabled;
+                        if ui
+                            .add_enabled(
+                                self.connected,
+                                egui::Checkbox::new(&mut enabled, "Steuerung aktiv (Master)"),
+                            )
+                            .changed()
+                        {
+                            self.config.controls.enabled = enabled;
+                            self.settings_form.controls_enabled = enabled;
+                            self.send_cmd(ClientCommand::SetControlsEnabled { enabled });
+                        }
+
+                        ui.add_space(10.0);
+                        let mut dry_run = self.config.controls.dry_run;
+                        if ui
+                            .add_enabled(
+                                self.connected,
+                                egui::Checkbox::new(&mut dry_run, "Dry-Run (nur simulieren)"),
+                            )
+                            .on_hover_text(
+                                "Simuliert & protokolliert alle Tastendrücke ohne echte Eingaben ans Spiel zu senden",
+                            )
+                            .changed()
+                        {
+                            self.config.controls.dry_run = dry_run;
+                            self.settings_form.controls_dry_run = dry_run;
+                            self.send_cmd(ClientCommand::SetControlsDryRun { enabled: dry_run });
+                        }
+
+                        ui.add_space(10.0);
+                        let mut pilot_seat = self.config.controls.require_pilot_seat;
+                        if ui
+                            .add_enabled(
+                                self.connected,
+                                egui::Checkbox::new(&mut pilot_seat, "Nur im Pilotensitz"),
+                            )
+                            .on_hover_text(
+                                "Blockiert Sprach-/CLI-Befehle, solange Game.log keinen aktiven Pilotensitz meldet",
+                            )
+                            .changed()
+                        {
+                            self.config.controls.require_pilot_seat = pilot_seat;
+                            self.settings_form.controls_require_pilot_seat = pilot_seat;
+                            self.send_cmd(ClientCommand::SetControlsRequirePilotSeat {
+                                enabled: pilot_seat,
+                            });
+                        }
+
+                        ui.add_space(10.0);
+                        let mut block_danger = self.config.controls.block_dangerous;
+                        if ui
+                            .add_enabled(
+                                self.connected,
+                                egui::Checkbox::new(
+                                    &mut block_danger,
+                                    "Gefährliche Befehle sperren & loggen",
+                                ),
+                            )
+                            .on_hover_text(
+                                "Blockiert & protokolliert Self-Destruct, Eject, Exit Seat sowie Backspace / Alt+Y",
+                            )
+                            .changed()
+                        {
+                            self.config.controls.block_dangerous = block_danger;
+                            self.settings_form.controls_block_dangerous = block_danger;
+                            self.send_cmd(ClientCommand::SetControlsBlockDangerous {
+                                enabled: block_danger,
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Backend-Auswahl:").color(TEXT_MUTED));
+                        let mut backend_sel = self.config.controls.backend.clone();
+                        let cur_lbl = match backend_sel.as_str() {
+                            "uinput" => "uinput (nativ Linux)",
+                            "ydotool" => "ydotool (Daemon)",
+                            "dry_run" => "Dry-Run (Simulation)",
+                            _ => "Auto (uinput → ydotool)",
+                        };
+                        let mut changed_backend = false;
+                        egui::ComboBox::from_id_salt("controls_tab_backend_combo")
+                            .selected_text(cur_lbl)
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for (val, lbl) in [
+                                    ("auto", "Auto (uinput → ydotool)"),
+                                    ("uinput", "uinput (nativ Linux)"),
+                                    ("ydotool", "ydotool (Daemon)"),
+                                    ("dry_run", "Dry-Run (Simulation)"),
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut backend_sel, val.to_string(), lbl)
+                                        .changed()
+                                    {
+                                        changed_backend = true;
+                                    }
+                                }
+                            });
+                        if changed_backend && self.connected {
+                            self.config.controls.backend = backend_sel.clone();
+                            self.settings_form.controls_backend = backend_sel.clone();
+                            self.send_cmd(ClientCommand::SetControlsBackend {
+                                backend: backend_sel,
+                            });
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Test-Verzögerung: {} ms (in Einstellungen anpassbar) · Primär: LLM Tool-Calling · Fallback: Lokaler Phrasen-Matcher",
+                                self.config.controls.test_delay_ms
+                            ))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 2. Action / Macro Editor Card (controls.toml)
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_title(ui, "Aktion / Makro erstellen oder anpassen (controls.toml)");
+                    ui.label(
+                        RichText::new(
+                            "Syntax: N · LAlt+N · Hold:B:500 · F5*3 · Makro: LAlt+N; wait:250; N; wait:150; L (evdev-Scancodes; alle Standard-Tasten sind QWERTZ-identisch, Y/Z ggf. beachten).",
+                        )
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+
+                    egui::Grid::new("controls_editor_grid")
+                        .num_columns(4)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("ID:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_id)
+                                    .hint_text("z. B. cargo_doors oder landing_gear")
+                                    .desired_width(210.0),
+                            );
+                            ui.label(RichText::new("Name:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_name)
+                                    .hint_text("z. B. Frachtrampe öffnen")
+                                    .desired_width(240.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("Tasten / Makro:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_keys)
+                                    .hint_text("z. B. LAlt+N; wait:250; N")
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(210.0),
+                            );
+                            ui.label(RichText::new("Kategorie:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_category)
+                                    .hint_text("Benutzer / Flug & Landung / Makros")
+                                    .desired_width(240.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("Sprach-Phrasen:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_phrases)
+                                    .hint_text("kommagetrennt, z. B. rampe auf, frachtraum öffnen")
+                                    .desired_width(210.0),
+                            );
+                            ui.label(RichText::new("Beschreibung:").color(TEXT_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ctrl_edit_description)
+                                    .hint_text("Kurzinfo für das LLM & Cockpit")
+                                    .desired_width(240.0),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.ctrl_edit_enabled, "Aktiv");
+                        ui.checkbox(&mut self.ctrl_edit_dangerous, "Als gefährlich markieren");
+
+                        let can_save = self.connected
+                            && !self.ctrl_edit_id.trim().is_empty()
+                            && !self.ctrl_edit_name.trim().is_empty()
+                            && !self.ctrl_edit_keys.trim().is_empty();
+                        if ui.add_enabled(can_save, accent_button("Speichern")).clicked() {
+                            let phrases: Vec<String> = self
+                                .ctrl_edit_phrases
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            self.send_cmd(ClientCommand::ControlUpsertAction {
+                                id: self.ctrl_edit_id.trim().to_string(),
+                                name: self.ctrl_edit_name.trim().to_string(),
+                                category: self.ctrl_edit_category.trim().to_string(),
+                                description: self.ctrl_edit_description.trim().to_string(),
+                                keys: self.ctrl_edit_keys.trim().to_string(),
+                                phrases,
+                                enabled: self.ctrl_edit_enabled,
+                                dangerous: self.ctrl_edit_dangerous,
+                            });
+                        }
+                        if ui.add(subtle_button("Formular leeren")).clicked() {
+                            self.ctrl_edit_id.clear();
+                            self.ctrl_edit_name.clear();
+                            self.ctrl_edit_category = "Benutzer".to_string();
+                            self.ctrl_edit_description.clear();
+                            self.ctrl_edit_keys.clear();
+                            self.ctrl_edit_phrases.clear();
+                            self.ctrl_edit_enabled = true;
+                            self.ctrl_edit_dangerous = false;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 3. Action Catalog Card
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        section_title(ui, "Aktions-Katalog");
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ctrl_filter)
+                                .hint_text("ID, Name, Taste oder Phrase suchen…")
+                                .desired_width(240.0),
+                        );
+                        if !self.ctrl_filter.is_empty() && ui.small_button("✕").clicked() {
+                            self.ctrl_filter.clear();
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    let categories = [
+                        "",
+                        "Flug & Landung",
+                        "Antrieb & Quantum",
+                        "Systeme & Start",
+                        "Energieverteilung",
+                        "Schilde",
+                        "Sensoren & Kampf",
+                        "Makros",
+                        "Benutzer",
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        for cat in categories {
+                            let selected = self.ctrl_category_filter == cat;
+                            let lbl = if cat.is_empty() { "Alle" } else { cat };
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).size(11.5).color(if selected {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            )
+                            .fill(if selected { ACCENT_INDIGO } else { BG_ELEVATED })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { ACCENT_VIOLET } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(btn).clicked() {
+                                self.ctrl_category_filter = cat.to_string();
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    let needle = self.ctrl_filter.trim().to_lowercase();
+                    let cat_filter = self.ctrl_category_filter.clone();
+                    let actions_snapshot: Vec<ShipAction> = self
+                        .controls
+                        .actions
+                        .iter()
+                        .filter(|a| {
+                            if !cat_filter.is_empty() && a.category != cat_filter {
+                                return false;
+                            }
+                            if needle.is_empty() {
+                                return true;
+                            }
+                            a.id.to_lowercase().contains(&needle)
+                                || a.name.to_lowercase().contains(&needle)
+                                || a.keys.to_lowercase().contains(&needle)
+                                || a.category.to_lowercase().contains(&needle)
+                                || a.phrases
+                                    .iter()
+                                    .any(|p| p.to_lowercase().contains(&needle))
+                        })
+                        .cloned()
+                        .collect();
+
+                    let mut toggle_cmd: Option<(String, bool)> = None;
+                    let mut trigger_cmd: Option<String> = None;
+                    let mut edit_target: Option<ShipAction> = None;
+                    let mut reset_cmd: Option<String> = None;
+                    let mut delete_cmd: Option<String> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("controls_catalog_scroll")
+                        .max_height(330.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("controls_catalog_grid")
+                                .striped(true)
+                                .num_columns(6)
+                                .spacing([12.0, 6.0])
+                                .min_col_width(40.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("An").strong().color(TEXT_MUTED));
+                                    ui.label(RichText::new("Aktion").strong().color(TEXT_MUTED));
+                                    ui.label(RichText::new("Kategorie").strong().color(TEXT_MUTED));
+                                    ui.label(RichText::new("Keybind").strong().color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new("Fallback-Phrasen")
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label(RichText::new("Aktionen").strong().color(TEXT_MUTED));
+                                    ui.end_row();
+
+                                    for action in &actions_snapshot {
+                                        let mut is_on = action.enabled;
+                                        if ui
+                                            .add_enabled(
+                                                self.connected,
+                                                egui::Checkbox::without_text(&mut is_on),
+                                            )
+                                            .changed()
+                                        {
+                                            toggle_cmd = Some((action.id.clone(), is_on));
+                                        }
+
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&action.name)
+                                                        .strong()
+                                                        .color(if action.enabled {
+                                                            TEXT_PRIMARY
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        }),
+                                                );
+                                                if action.overridden {
+                                                    pill_badge(ui, "Angepasst", COLOR_AMBER);
+                                                } else if !action.builtin {
+                                                    pill_badge(ui, "Eigen", ACCENT_VIOLET);
+                                                }
+                                                if action.dangerous {
+                                                    pill_badge(ui, "Gefährlich", COLOR_RED);
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(&action.id)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+
+                                        pill_badge(ui, &action.category, ACCENT_VIOLET);
+                                        pill_badge(ui, &action.keys, ACCENT_CYAN);
+
+                                        let phrases_preview = if action.phrases.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            let joined = action.phrases.join(", ");
+                                            if joined.chars().count() > 36 {
+                                                let cut: String = joined.chars().take(35).collect();
+                                                format!("{cut}…")
+                                            } else {
+                                                joined
+                                            }
+                                        };
+                                        let p_lbl = ui.label(
+                                            RichText::new(phrases_preview)
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        if !action.phrases.is_empty() {
+                                            p_lbl.on_hover_text(action.phrases.join(", "));
+                                        }
+
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    self.connected,
+                                                    egui::Button::new("Test").small(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Löst '{}' nach {} ms aus",
+                                                    action.name,
+                                                    self.config.controls.test_delay_ms
+                                                ))
+                                                .clicked()
+                                            {
+                                                trigger_cmd = Some(action.id.clone());
+                                            }
+                                            if ui.small_button("Bearbeiten").clicked() {
+                                                edit_target = Some(action.clone());
+                                            }
+                                            if action.builtin && action.overridden {
+                                                if ui
+                                                    .add_enabled(
+                                                        self.connected,
+                                                        egui::Button::new("Reset").small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    reset_cmd = Some(action.id.clone());
+                                                }
+                                            } else if !action.builtin
+                                                && ui
+                                                    .add_enabled(
+                                                        self.connected,
+                                                        egui::Button::new("Löschen").small(),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                delete_cmd = Some(action.id.clone());
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+
+                    if let Some((action_id, enabled)) = toggle_cmd {
+                        self.send_cmd(ClientCommand::ControlSetActionEnabled { action_id, enabled });
+                    }
+                    if let Some(action_id) = trigger_cmd {
+                        let delay = if self.config.controls.dry_run
+                            || self.config.controls.backend == "dry_run"
+                        {
+                            0
+                        } else {
+                            self.config.controls.test_delay_ms
+                        };
+                        self.send_cmd(ClientCommand::ControlTrigger {
+                            action_id,
+                            repeat: None,
+                            delay_ms: delay,
+                        });
+                    }
+                    if let Some(a) = edit_target {
+                        self.ctrl_edit_id = a.id;
+                        self.ctrl_edit_name = a.name;
+                        self.ctrl_edit_category = a.category;
+                        self.ctrl_edit_description = a.description;
+                        self.ctrl_edit_keys = a.keys;
+                        self.ctrl_edit_phrases = a.phrases.join(", ");
+                        self.ctrl_edit_enabled = a.enabled;
+                        self.ctrl_edit_dangerous = a.dangerous;
+                    }
+                    if let Some(action_id) = reset_cmd {
+                        self.send_cmd(ClientCommand::ControlResetAction { action_id });
+                    }
+                    if let Some(action_id) = delete_cmd {
+                        self.send_cmd(ClientCommand::ControlDeleteAction { action_id });
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 4. Control & Security Audit Log Card
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_title(ui, "Steuerungs- & Sicherheits-Protokoll (Audit-Log)");
+                        ui.add_space(8.0);
+                        pill_badge(
+                            ui,
+                            &format!("{} Einträge", self.controls.audit_log.len()),
+                            TEXT_MUTED,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.connected && !self.controls.audit_log.is_empty(),
+                                    subtle_button("Protokoll leeren"),
+                                )
+                                .clicked()
+                            {
+                                self.send_cmd(ClientCommand::ControlClearAudit);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    if self.controls.audit_log.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Noch keine Steuerbefehle oder Sicherheits-Blockierungen protokolliert.",
+                            )
+                            .color(TEXT_MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("controls_audit_scroll")
+                            .max_height(210.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Grid::new("controls_audit_grid")
+                                    .striped(true)
+                                    .num_columns(6)
+                                    .spacing([12.0, 5.0])
+                                    .min_col_width(55.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Zeit").strong().color(TEXT_MUTED));
+                                        ui.label(RichText::new("Quelle").strong().color(TEXT_MUTED));
+                                        ui.label(RichText::new("Status").strong().color(TEXT_MUTED));
+                                        ui.label(RichText::new("Aktion").strong().color(TEXT_MUTED));
+                                        ui.label(RichText::new("Tasten").strong().color(TEXT_MUTED));
+                                        ui.label(RichText::new("Detail").strong().color(TEXT_MUTED));
+                                        ui.end_row();
+
+                                        for entry in self.controls.audit_log.iter().rev() {
+                                            render_audit_row(ui, entry);
+                                        }
+                                    });
+                            });
+                    }
+                });
+            });
+    }
+}
+
+fn render_audit_row(ui: &mut egui::Ui, entry: &ControlAuditEntry) {
+    let (status_lbl, status_col) = match entry.outcome.as_str() {
+        "executed" => ("Ausgeführt", COLOR_EMERALD),
+        "dry_run" => ("Dry-Run", COLOR_AMBER),
+        "blocked" => ("Blockiert", COLOR_RED),
+        _ => ("Fehler", COLOR_RED),
+    };
+    ui.label(RichText::new(&entry.ts).monospace().color(TEXT_MUTED));
+    pill_badge(ui, &entry.source.to_uppercase(), ACCENT_VIOLET);
+    pill_badge(ui, status_lbl, status_col);
+    ui.label(RichText::new(&entry.action_name).strong().color(TEXT_PRIMARY));
+    ui.label(
+        RichText::new(&entry.keys_summary)
+            .monospace()
+            .color(ACCENT_CYAN),
+    );
+    ui.label(RichText::new(&entry.detail).size(12.0).color(TEXT_PRIMARY));
+    ui.end_row();
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: Flotte
 // ---------------------------------------------------------------------------
 
 impl CockpitApp {
@@ -2124,6 +2913,7 @@ impl CockpitApp {
                         let patch = self.settings_form.into_patch();
                         self.settings_form.new_api_key.clear();
                         self.settings_form.new_openai_api_key.clear();
+                        self.settings_form.new_google_tts_api_key.clear();
                         self.settings_dirty = false;
                         self.send_cmd(ClientCommand::UpdateConfig { patch });
                     }
@@ -2244,6 +3034,47 @@ impl CockpitApp {
                             {
                                 self.settings_dirty = true;
                             }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Salvage-Warn-Ansage").color(TEXT_MUTED));
+                            if ui
+                                .checkbox(
+                                    &mut self.settings_form.salvage_alerts_enabled,
+                                    "Warnung ansagen, wenn der Server Salvage-Material verwirft",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Antwortlänge").color(TEXT_MUTED));
+                            let len_lbl = match self.settings_form.response_length.as_str() {
+                                "short" => "Kurz (1–2 Sätze · Gefecht)",
+                                "detailed" => "Ausführlich (4–8 Sätze · Plaudermodus)",
+                                _ => "Normal (2–5 Sätze · Ausgewogen)",
+                            };
+                            egui::ComboBox::from_id_salt("settings_response_length_combo")
+                                .selected_text(len_lbl)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        ("short", "Kurz (1–2 Sätze · Gefecht)"),
+                                        ("normal", "Normal (2–5 Sätze · Ausgewogen)"),
+                                        ("detailed", "Ausführlich (4–8 Sätze · Plaudermodus)"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings_form.response_length,
+                                                val.to_string(),
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                    }
+                                });
                             ui.end_row();
 
                             ui.label(RichText::new("Proaktiv-Cooldown").color(TEXT_MUTED));
@@ -2458,18 +3289,43 @@ impl CockpitApp {
 
                 ui.add_space(10.0);
 
-                // Section 4: Pocket TTS
+                // Section 4: Sprachausgabe (Google Cloud Chirp 3 HD & Pocket TTS)
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        section_title(ui, "Pocket TTS (Lokal auf CPU)");
+                    ui.horizontal_wrapped(|ui| {
+                        section_title(ui, "Sprachausgabe (Google Cloud Chirp 3 HD & Pocket TTS)");
+                        ui.add_space(8.0);
+                        if self.config.has_google_tts_api_key {
+                            pill_badge(ui, "Google Cloud TTS: Bereit", COLOR_EMERALD);
+                        } else {
+                            pill_badge(ui, "Google Cloud TTS: Kein Key", TEXT_MUTED);
+                        }
+                        let cap = self.tts.google_char_cap.max(self.config.tts.google_monthly_char_cap);
+                        let usage_txt = if cap > 0 {
+                            let pct = (self.tts.google_chars_used as f64 / cap as f64) * 100.0;
+                            format!(
+                                "Monat: {} / {} Zeichen ({:.1}%)",
+                                self.tts.google_chars_used, cap, pct
+                            )
+                        } else {
+                            format!("Monat: {} Zeichen", self.tts.google_chars_used)
+                        };
+                        let usage_col = if cap > 0 && self.tts.google_chars_used >= cap {
+                            COLOR_RED
+                        } else if cap > 0 && self.tts.google_chars_used * 10 >= cap * 8 {
+                            COLOR_AMBER
+                        } else {
+                            ACCENT_CYAN
+                        };
+                        pill_badge(ui, &usage_txt, usage_col);
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(self.connected, subtle_button("TTS-Test abspielen"))
                                 .clicked()
                             {
                                 self.send_cmd(ClientCommand::SpeakTest {
-                                    text: "Bordcomputer-Funkcheck. Alle Systeme laufen im grünen Bereich."
+                                    text: "Bordcomputer-Funkcheck! Fahrwerk und Schilde laufen bei fünfundachtzig Prozent — bereit zum Abflug."
                                         .to_string(),
                                 });
                             }
@@ -2484,14 +3340,124 @@ impl CockpitApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new("Sprachausgabe").color(TEXT_MUTED));
                             if ui
-                                .checkbox(&mut self.settings_form.tts_enabled, "Pocket TTS aktiv")
+                                .checkbox(&mut self.settings_form.tts_enabled, "Sprachausgabe aktiv")
                                 .changed()
                             {
                                 self.settings_dirty = true;
                             }
                             ui.end_row();
 
-                            ui.label(RichText::new("Sprachmodell").color(TEXT_MUTED));
+                            ui.label(RichText::new("TTS-Backend").color(TEXT_MUTED));
+                            let tb_lbl = match self.settings_form.tts_backend.as_str() {
+                                "google_cloud" => "Google Cloud TTS (Fallback: Pocket TTS)",
+                                "pocket" => "Pocket TTS (100% lokal auf CPU)",
+                                _ => "Auto (Google Cloud → Pocket Fallback)",
+                            };
+                            egui::ComboBox::from_id_salt("settings_tts_backend_combo")
+                                .selected_text(tb_lbl)
+                                .width(320.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        ("auto", "Auto (Google Cloud → Pocket Fallback)"),
+                                        ("google_cloud", "Google Cloud TTS (Fallback: Pocket TTS)"),
+                                        ("pocket", "Pocket TTS (100% lokal auf CPU)"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings_form.tts_backend,
+                                                val.to_string(),
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Google Cloud TTS Key").color(TEXT_MUTED));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.settings_form.new_google_tts_api_key,
+                                    )
+                                    .password(true)
+                                    .hint_text("Google Cloud API-Key (leer = unverändert; Cloud TTS API aktivieren)")
+                                    .desired_width(420.0),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Google-Stimme").color(TEXT_MUTED));
+                            let gvoice_lbl = crate::tts::google_cloud::display_voice_label(
+                                &self.settings_form.tts_google_voice,
+                            );
+                            egui::ComboBox::from_id_salt("settings_tts_google_voice_combo")
+                                .selected_text(gvoice_lbl)
+                                .width(340.0)
+                                .show_ui(ui, |ui| {
+                                    for (id, lbl) in crate::tts::google_cloud::GOOGLE_CLOUD_VOICES {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings_form.tts_google_voice,
+                                                (*id).to_string(),
+                                                *lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Cloud-Sprechtempo").color(TEXT_MUTED));
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.settings_form.tts_google_speaking_rate,
+                                        0.75..=1.40,
+                                    )
+                                    .step_by(0.05)
+                                    .fixed_decimals(2)
+                                    .text("×"),
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Monats-Schutzlimit").color(TEXT_MUTED));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(
+                                            &mut self.settings_form.tts_google_monthly_char_cap,
+                                        )
+                                        .range(0..=4_000_000)
+                                        .speed(10_000)
+                                        .suffix(" Zeichen"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings_dirty = true;
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "(Free-Tier: 1 Mio. Chirp 3 HD / Neural2 · 4 Mio. WaveNet · bei Limit → Pocket Fallback)",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Pocket Sprachmodell").color(TEXT_MUTED));
                             egui::ComboBox::from_id_salt("settings_tts_language_combo")
                                 .selected_text(&self.settings_form.tts_language)
                                 .width(240.0)
@@ -2574,6 +3540,116 @@ impl CockpitApp {
                                 .checkbox(
                                     &mut self.settings_form.radio_beep,
                                     "Kurzen Funk-Bestätigungston vor Sprachausgabe spielen",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+                        });
+                });
+
+                ui.add_space(10.0);
+
+                // Section 5: Schiffssteuerung & Input-Backend
+                card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_title(ui, "Schiffssteuerung & Input-Backend");
+                    ui.add_space(4.0);
+
+                    egui::Grid::new("settings_controls_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 8.0])
+                        .min_col_width(180.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Master-Schalter").color(TEXT_MUTED));
+                            if ui
+                                .checkbox(
+                                    &mut self.settings_form.controls_enabled,
+                                    "Schiffssteuerung per LLM Tool-Calling & Offline-Fallback aktivieren",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Input-Backend").color(TEXT_MUTED));
+                            let b_lbl = match self.settings_form.controls_backend.as_str() {
+                                "uinput" => "uinput (nativ Linux)",
+                                "ydotool" => "ydotool (Daemon-Fallback)",
+                                "dry_run" => "Dry-Run (Simulation)",
+                                _ => "Auto (uinput → ydotool)",
+                            };
+                            egui::ComboBox::from_id_salt("settings_controls_backend_combo")
+                                .selected_text(b_lbl)
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        ("auto", "Auto (uinput → ydotool)"),
+                                        ("uinput", "uinput (nativ Linux)"),
+                                        ("ydotool", "ydotool (Daemon-Fallback)"),
+                                        ("dry_run", "Dry-Run (Simulation)"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings_form.controls_backend,
+                                                val.to_string(),
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings_dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Dry-Run-Modus").color(TEXT_MUTED));
+                            if ui
+                                .checkbox(
+                                    &mut self.settings_form.controls_dry_run,
+                                    "Tastendrücke nur simulieren & loggen (keine echten Eingaben)",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Pilotensitz-Guard").color(TEXT_MUTED));
+                            if ui
+                                .checkbox(
+                                    &mut self.settings_form.controls_require_pilot_seat,
+                                    "Nur ausführen, wenn Game.log den Pilotensitz meldet",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Gefährliche Befehle").color(TEXT_MUTED));
+                            if ui
+                                .checkbox(
+                                    &mut self.settings_form.controls_block_dangerous,
+                                    "Self-Destruct, Eject, Exit Seat, Backspace & Alt+Y sperren & loggen",
+                                )
+                                .changed()
+                            {
+                                self.settings_dirty = true;
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("GUI Test-Verzögerung").color(TEXT_MUTED));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.settings_form.controls_test_delay_ms,
+                                    )
+                                    .range(0..=10_000)
+                                    .speed(100)
+                                    .suffix(" ms"),
                                 )
                                 .changed()
                             {
@@ -2849,6 +3925,13 @@ impl CockpitApp {
                                 &format!("History-Turns: {}", brain.history_turns),
                                 TEXT_MUTED,
                             );
+                            if !brain.last_tool_calls.is_empty() {
+                                pill_badge(
+                                    ui,
+                                    &format!("Tools: {}", brain.last_tool_calls),
+                                    COLOR_EMERALD,
+                                );
+                            }
                         });
 
                         ui.add_space(6.0);

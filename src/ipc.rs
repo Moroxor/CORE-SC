@@ -3,6 +3,7 @@
 
 use crate::brain::BrainDebugSnapshot;
 use crate::config::SafeConfig;
+use crate::controls::{ControlAuditEntry, ControlsSnapshot};
 use crate::fleet::FleetSnapshot;
 use crate::log_parser::{GameEvent, ShipState};
 use crate::pronunciation::PronRule;
@@ -25,10 +26,19 @@ pub struct ChatEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TtsStatus {
     pub enabled: bool,
+    /// "pocket" | "google_cloud"
+    #[serde(default)]
+    pub active_backend: String,
     pub state: String, // "idle" | "loading" | "ready" | "speaking" | "error"
     pub detail: String,
     pub language: String,
     pub voice: String,
+    #[serde(default)]
+    pub google_voice: String,
+    #[serde(default)]
+    pub google_chars_used: u64,
+    #[serde(default)]
+    pub google_char_cap: u64,
     pub quantize: bool,
     pub threads: usize,
     pub volume: f32,
@@ -67,6 +77,8 @@ pub struct ConfigPatch {
     pub sarcasm_level: u8,
     pub proactive_enabled: bool,
     pub proactive_cooldown_secs: u64,
+    pub salvage_alerts_enabled: bool,
+    pub response_length: String,
     pub custom_instructions: String,
     pub llm_provider: String,
     /// Only overwrites stored Gemini API key when `Some(non_empty)`.
@@ -78,12 +90,24 @@ pub struct ConfigPatch {
     /// Only overwrites stored OpenAI/Groq API key when `Some(non_empty)`.
     pub new_openai_api_key: Option<String>,
     pub tts_enabled: bool,
+    pub tts_backend: String,
+    /// Only overwrites stored Google Cloud TTS API key when `Some(non_empty)`.
+    pub new_google_tts_api_key: Option<String>,
+    pub tts_google_voice: String,
+    pub tts_google_speaking_rate: f32,
+    pub tts_google_monthly_char_cap: u64,
     pub tts_language: String,
     pub tts_voice: String,
     pub tts_threads: usize,
     pub tts_quantize: bool,
     pub tts_volume: f32,
     pub radio_beep: bool,
+    pub controls_enabled: bool,
+    pub controls_backend: String,
+    pub controls_dry_run: bool,
+    pub controls_require_pilot_seat: bool,
+    pub controls_block_dangerous: bool,
+    pub controls_test_delay_ms: u64,
 }
 
 /// Commands sent from a client (GUI or `cora-sc ctl`) to the daemon.
@@ -105,6 +129,12 @@ pub enum ClientCommand {
     ResetSalvage,
     SetProactive {
         enabled: bool,
+    },
+    SetSalvageAlerts {
+        enabled: bool,
+    },
+    SetResponseLength {
+        length: String,
     },
     SetTtsEnabled {
         enabled: bool,
@@ -144,6 +174,49 @@ pub enum ClientCommand {
     UpdateConfig {
         patch: ConfigPatch,
     },
+    SetControlsEnabled {
+        enabled: bool,
+    },
+    SetControlsDryRun {
+        enabled: bool,
+    },
+    SetControlsRequirePilotSeat {
+        enabled: bool,
+    },
+    SetControlsBlockDangerous {
+        enabled: bool,
+    },
+    SetControlsBackend {
+        backend: String,
+    },
+    ControlTrigger {
+        action_id: String,
+        #[serde(default)]
+        repeat: Option<u32>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
+    ControlUpsertAction {
+        id: String,
+        name: String,
+        category: String,
+        description: String,
+        keys: String,
+        phrases: Vec<String>,
+        enabled: bool,
+        dangerous: bool,
+    },
+    ControlSetActionEnabled {
+        action_id: String,
+        enabled: bool,
+    },
+    ControlDeleteAction {
+        action_id: String,
+    },
+    ControlResetAction {
+        action_id: String,
+    },
+    ControlClearAudit,
     InjectLogLine {
         line: String,
     },
@@ -167,6 +240,7 @@ pub enum DaemonEvent {
         chat: Vec<ChatEntry>,
         user_pron_rules: Vec<PronRule>,
         builtin_pron_rules: Vec<PronRule>,
+        controls: ControlsSnapshot,
         debug: DebugSnapshot,
         debug_logs: Vec<DebugLogEntry>,
         mic_recording: bool,
@@ -201,6 +275,12 @@ pub enum DaemonEvent {
     PronTestResult {
         original: String,
         normalized: String,
+    },
+    ControlsUpdated {
+        controls: ControlsSnapshot,
+    },
+    ControlAuditAdded {
+        entry: ControlAuditEntry,
     },
     DebugLogAdded {
         entry: DebugLogEntry,

@@ -13,6 +13,10 @@ language = "de"
 sarcasm_level = 5
 proactive_enabled = true
 proactive_cooldown_secs = 10
+# Proaktive Ansage, wenn der Server Salvage-Material verwirft (Anti-Cheat/Desync):
+salvage_alerts_enabled = true
+# Antwortlänge: "short" (1-2 Sätze, Gefecht) | "normal" (2-5 Sätze, Standard) | "detailed" (4-8 Sätze)
+response_length = "normal"
 # Optionale eigene Stil-Anweisung für den System-Prompt:
 custom_instructions = ""
 
@@ -43,9 +47,21 @@ models = [
 
 [tts]
 enabled = true
+# TTS-Backend: "auto" (Google Cloud TTS falls Key gesetzt, sonst lokal Pocket TTS; automatischer Fallback!)
+# | "google_cloud" (Google Cloud Chirp 3 HD / Neural2, Fallback auf Pocket TTS)
+# | "pocket" (100% lokal auf CPU)
+backend = "auto"
+# Google Cloud Text-to-Speech API-Key (leer = GOOGLE_CLOUD_TTS_API_KEY aus .env nutzen)
+google_api_key = ""
+# Standard-Stimme: de-DE-Chirp3-HD-Leda (Alternativen: Kore, Aoede, Zephyr, Neural2-G, Wavenet-G …)
+google_voice = "de-DE-Chirp3-HD-Leda"
+google_speaking_rate = 1.0
+# Sicherheits-Cap pro Kalendermonat (Free-Tier: 1.000.000 für Chirp 3 HD / Neural2; 0 = unbegrenzt)
+google_monthly_char_cap = 900000
+# Lokales Pocket-TTS-Modell (auch automatischer Offline-/Cap-Fallback):
 # Verfügbare Modelle: german_24l, german, english, french_24l, french, spanish_24l, spanish, italian_24l, italian, portuguese_24l, portuguese, dutch_24l, dutch
 language = "german_24l"
-# Beliebte Stimmen: anna, cosette, estelle, alba, vera, fantine, eponine, azelma, mary, jane, eve, juergen
+# Beliebte Pocket-Stimmen: anna, cosette, estelle, alba, vera, fantine, eponine, azelma, mary, jane, eve, juergen
 voice = "anna"
 threads = 4
 quantize = true
@@ -55,3 +71,17 @@ radio_beep = true
 [ipc]
 # Leer = Standard ($XDG_RUNTIME_DIR/cora-sc.sock bzw. /tmp/cora-sc-<uid>.sock)
 socket_path = ""
+
+[controls]
+# Schiffssteuerung / Sprachbefehle aktivieren (jederzeit per Topbar-Toggle umschaltbar)
+enabled = true
+# Input-Backend: "auto" (Linux: /dev/uinput -> ydotool Fallback) | "uinput" | "ydotool" | "dry_run"
+backend = "auto"
+# Dry-Run: simuliert und loggt alle Tastendrücke ohne echte Eingaben ans Spiel zu senden
+dry_run = false
+# Optionaler Pilotensitz-Guard: nur ausführen, wenn Game.log den Pilotensitz meldet
+require_pilot_seat = false
+# Gefährliche Befehle (Self-Destruct, Eject, Exit Seat, Backspace, LAlt+Y) blockieren & loggen
+block_dangerous = true
+# Verzögerung (ms) beim Klick auf "Test" im Steuerungs-Tab, um ins Spiel zu wechseln
+test_delay_ms = 2000

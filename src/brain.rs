@@ -2,16 +2,43 @@
 //! 1. OpenAI-compatible SSE streaming (`/chat/completions`) + Whisper STT (`/audio/transcriptions`)
 //!    for ultra-fast Groq (~200 ms), Cerebras, OpenRouter, OpenAI, or local Ollama/vLLM
 //! 2. Google Gemini REST SSE streaming (`:streamGenerateContent?alt=sse`) with minimal/zero thinking
-//!    & 4-model fallback + automatic cross-provider failover on 503/timeout!
+//!    & 4-model fallback + automatic cross-provider failover on 503/timeout
+//! 3. Native SSE LLM Tool-Calling (`execute_ship_commands`) on BOTH OpenAI-compatible & Gemini
+//!    endpoints — zero extra latency on regular chat, seamless Turn-2 spoken confirmation after
+//!    executing ship controls!
 
 use crate::config::AppConfig;
 use crate::log_parser::{GameEvent, ShipState};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShipCommandCall {
+    pub action_id: String,
+    #[serde(default)]
+    pub repeat: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecutionResult {
+    pub action_id: String,
+    pub action_name: String,
+    pub ok: bool,
+    pub outcome: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub catalog_prompt: String,
+    pub openai_tools: Value,
+    pub gemini_tools_text: Value,
+    pub gemini_tools_audio: Value,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoraReply {
@@ -20,6 +47,8 @@ pub struct CoraReply {
     pub model: String,
     pub ttft_ms: u64,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub executed_tools: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -29,6 +58,8 @@ pub struct BrainDebugSnapshot {
     pub last_latency_ms: u64,
     pub last_prompt_context: String,
     pub last_raw_response: String,
+    #[serde(default)]
+    pub last_tool_calls: String,
     pub history_turns: usize,
 }
 
@@ -343,14 +374,162 @@ fn build_whisper_multipart(
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-fn extract_openai_sse_delta(payload: &str) -> Option<String> {
+#[derive(Debug, Clone, Default)]
+struct OpenAiToolCallAccum {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Default)]
+struct OpenAiSseChunk {
+    content: Option<String>,
+    tool_deltas: Vec<(usize, Option<String>, Option<String>, Option<String>)>,
+}
+
+fn parse_openai_sse_chunk(payload: &str) -> Option<OpenAiSseChunk> {
     let val = serde_json::from_str::<Value>(payload).ok()?;
-    let txt = val["choices"][0]["delta"]["content"].as_str()?;
-    if txt.is_empty() {
+    let delta = &val["choices"][0]["delta"];
+    if delta.is_null() {
+        return None;
+    }
+
+    let content = delta["content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut tool_deltas = Vec::new();
+    if let Some(arr) = delta["tool_calls"].as_array() {
+        for tc in arr {
+            let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+            let id = tc["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let name = tc["function"]["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let args = tc["function"]["arguments"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            tool_deltas.push((idx, id, name, args));
+        }
+    }
+
+    if content.is_none() && tool_deltas.is_empty() {
         None
     } else {
-        Some(txt.to_string())
+        Some(OpenAiSseChunk {
+            content,
+            tool_deltas,
+        })
     }
+}
+
+fn accumulate_openai_tool_deltas(
+    map: &mut BTreeMap<usize, OpenAiToolCallAccum>,
+    deltas: Vec<(usize, Option<String>, Option<String>, Option<String>)>,
+) {
+    for (idx, id, name, args) in deltas {
+        let entry = map.entry(idx).or_default();
+        if let Some(i) = id {
+            entry.id = i;
+        }
+        if let Some(n) = name {
+            entry.name.push_str(&n);
+        }
+        if let Some(a) = args {
+            entry.arguments.push_str(&a);
+        }
+    }
+}
+
+/// Leniently parses `execute_ship_commands` arguments from OpenAI/Groq or Gemini JSON.
+pub fn parse_ship_commands_args(args: &Value) -> (Vec<ShipCommandCall>, Option<String>) {
+    let pilot_transcript = args["pilot_transcript"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    if let Some(arr) = args["commands"].as_array() {
+        for item in arr {
+            if let Some(id) = item.as_str() {
+                let clean = id.trim();
+                if !clean.is_empty() {
+                    out.push(ShipCommandCall {
+                        action_id: clean.to_string(),
+                        repeat: None,
+                    });
+                }
+            } else if let Some(id) = item["action_id"].as_str() {
+                let clean = id.trim();
+                if !clean.is_empty() {
+                    let repeat = item["repeat"].as_u64().map(|v| (v as u32).clamp(1, 10));
+                    out.push(ShipCommandCall {
+                        action_id: clean.to_string(),
+                        repeat,
+                    });
+                }
+            }
+        }
+    } else if let Some(id) = args["action_id"].as_str() {
+        let clean = id.trim();
+        if !clean.is_empty() {
+            let repeat = args["repeat"].as_u64().map(|v| (v as u32).clamp(1, 10));
+            out.push(ShipCommandCall {
+                action_id: clean.to_string(),
+                repeat,
+            });
+        }
+    }
+    (out, pilot_transcript)
+}
+
+/// Builds a crisp spoken fallback confirmation when Turn-2 synthesis fails after a tool call.
+pub fn format_local_tool_confirmation(results: &[ToolExecutionResult]) -> String {
+    if results.is_empty() {
+        return "Kein Steuerbefehl ausgeführt.".into();
+    }
+    let ok_names: Vec<&str> = results
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| r.action_name.as_str())
+        .collect();
+    let blocked: Vec<&str> = results
+        .iter()
+        .filter(|r| r.outcome == "blocked")
+        .map(|r| r.message.as_str())
+        .collect();
+    let errors: Vec<&str> = results
+        .iter()
+        .filter(|r| r.outcome == "error")
+        .map(|r| r.message.as_str())
+        .collect();
+    let any_dry = results.iter().any(|r| r.outcome == "dry_run");
+
+    let mut parts = Vec::new();
+    if !ok_names.is_empty() {
+        if any_dry {
+            parts.push(format!("Dry-Run simuliert: {}.", ok_names.join(", ")));
+        } else {
+            parts.push(format!("Erledigt: {}.", ok_names.join(", ")));
+        }
+    }
+    if !blocked.is_empty() {
+        parts.push(blocked.join(" "));
+    }
+    if !errors.is_empty() {
+        parts.push(errors.join(" "));
+    }
+    parts.join(" ")
+}
+
+fn summarize_tool_results(results: &[ToolExecutionResult]) -> Vec<String> {
+    results
+        .iter()
+        .map(|r| format!("{} [{}]", r.action_name, r.outcome))
+        .collect()
 }
 
 pub struct CoraBrain {
@@ -400,7 +579,11 @@ impl CoraBrain {
         self.debug.history_turns = self.history.len() / 2;
     }
 
-    fn build_system_prompt(cfg: &AppConfig, gemini_audio_mode: bool) -> String {
+    fn build_system_prompt(
+        cfg: &AppConfig,
+        gemini_audio_mode: bool,
+        tools: Option<&ToolSpec>,
+    ) -> String {
         let pilot = if cfg.pilot.name.trim().is_empty() {
             "Commander"
         } else {
@@ -420,12 +603,35 @@ impl CoraBrain {
                 cfg.copilot.custom_instructions.trim()
             )
         };
+        let tools_block = match tools {
+            Some(spec) => {
+                let audio_hint = if gemini_audio_mode {
+                    "\n- Im Sprachmodus: Wenn du `execute_ship_commands` aufrufst, fülle immer `pilot_transcript` mit der wörtlichen deutschen Transkription des Piloten."
+                } else {
+                    ""
+                };
+                format!("\n{}\n{audio_hint}\n", spec.catalog_prompt)
+            }
+            None => String::new(),
+        };
         let format_rule = if gemini_audio_mode {
-            "Antwortformat (exakt 2 Zeilen, kein Markdown, kein JSON):\n\
+            "Antwortformat für Textantworten (exakt 2 Zeilen, kein Markdown, kein JSON):\n\
              TRANSCRIPT: <wörtliche Transkription der Sprachnachricht>\n\
              SPEECH: <deine direkte Co-Pilot-Antwort für Headset & Cockpit-HUD>"
         } else {
             "Antworte direkt als reinen, sofort sprechbaren Text (kein JSON, kein Markdown, keine Sternchen, keine Emojis, keine Vorworte)."
+        };
+
+        let length_rule = match cfg.copilot.response_length.trim().to_ascii_lowercase().as_str() {
+            "short" => format!(
+                "Antworte immer auf Deutsch, ultrakompakt und knapp fürs Gefecht: 1 bis maximal 2 kurze Sätze (außer {pilot} fragt ausdrücklich nach Details)."
+            ),
+            "detailed" => format!(
+                "Antworte immer auf Deutsch, ausführlich, lebendig und gut erklärt: gerne 4 bis 8 natürliche Sätze mit Hintergrundinfos, praktischen Tipps oder trockenem Co-Pilot-Kommentar, ohne aber unnötig zu schwafeln."
+            ),
+            _ => format!(
+                "Antworte immer auf Deutsch, natürlich, flüssig und gesprächig fürs Headset: in der Regel 2 bis 5 stimmige Sätze — brich Antworten nicht künstlich nach einem Satz ab, sondern geh entspannt auf {pilot}s Thema ein (und bei Detailfragen gerne auch mehr)."
+            ),
         };
 
         format!(
@@ -435,48 +641,103 @@ impl CoraBrain {
              - Setze ironische Spitzen gezielt dort, wo es wirklich passt (z. B. bei Star-Citizen-Bugs oder Backspace-Stunts), bleib bei normalen Fragen, Statusinfos oder im Gefecht aber entspannt, klar und hilfreich.\n\
              - Sprich {pilot} informell mit \"Du\" an. Keine unterwürfigen Floskeln, keine billigen Sci-Fi-Klischees.\n\
              - WICHTIGE GEDÄCHTNISREGEL: Die LIVE SCHIFFS-TELEMETRIE im aktuellen Prompt hat IMMER absoluten Vorrang vor älteren Chat-Nachrichten! Nach einem Game-Crash, Respawn, Missionsende oder Neustart sind alte Positionen, Missionen oder Salvage-Verluste aus früheren Nachrichten veraltet und dürfen NICHT mehr als aktuell behauptet werden. Steht in der Telemetrie \"Unbekannt\" oder \"keine\", dann sag das ehrlich.\n\
-             - Antworte immer auf Deutsch, kompakt und sprechbar fürs Headset: in der Regel 1 bis 3 knackige Sätze (außer {pilot} fragt explizit nach Details).\n\
-             {extra}\n\
+             - {length_rule}\n\
+             {extra}{tools_block}\n\
              {format_rule}"
         )
     }
 
+    #[allow(dead_code)]
     pub fn ask_text_stream<F>(
         &mut self,
         cfg: &AppConfig,
         user_text: &str,
         state: &ShipState,
-        mut on_sentence: F,
+        on_sentence: F,
     ) -> CoraReply
     where
         F: FnMut(String),
     {
-        let context_block = state.to_prompt_context();
+        self.ask_text_stream_with_tools(cfg, user_text, state, None, on_sentence, |_| Vec::new())
+    }
+
+    pub fn ask_text_stream_with_tools<F, T>(
+        &mut self,
+        cfg: &AppConfig,
+        user_text: &str,
+        state: &ShipState,
+        tools: Option<&ToolSpec>,
+        mut on_sentence: F,
+        mut on_tool_call: T,
+    ) -> CoraReply
+    where
+        F: FnMut(String),
+        T: FnMut(&[ShipCommandCall]) -> Vec<ToolExecutionResult>,
+    {
+        let context_block = state.to_prompt_context_with_salvage(cfg.copilot.salvage_alerts_enabled);
         let prompt_text = format!(
             "{context_block}\n\nPilot ({}) sagt:\n{user_text}",
             cfg.pilot.name
         );
         self.debug.last_prompt_context = context_block;
+        self.debug.last_tool_calls.clear();
 
-        let reply = self.dispatch_text_stream(cfg, &prompt_text, 650, &mut on_sentence);
+        let max_tokens = match cfg.copilot.response_length.as_str() {
+            "short" => 380,
+            "detailed" => 1600,
+            _ => 950,
+        };
+
+        let reply = self.dispatch_text_stream(
+            cfg,
+            &prompt_text,
+            max_tokens,
+            tools,
+            &mut on_sentence,
+            &mut on_tool_call,
+        );
         if reply.error.is_none() {
             self.append_history(user_text.to_string(), reply.speech.clone());
         }
         reply
     }
 
+    #[allow(dead_code)]
     pub fn ask_audio_stream<F>(
         &mut self,
         cfg: &AppConfig,
         wav_bytes: &[u8],
         state: &ShipState,
-        mut on_sentence: F,
+        on_sentence: F,
     ) -> CoraReply
     where
         F: FnMut(String),
     {
-        let context_block = state.to_prompt_context();
+        self.ask_audio_stream_with_tools(cfg, wav_bytes, state, None, on_sentence, |_| Vec::new())
+    }
+
+    pub fn ask_audio_stream_with_tools<F, T>(
+        &mut self,
+        cfg: &AppConfig,
+        wav_bytes: &[u8],
+        state: &ShipState,
+        tools: Option<&ToolSpec>,
+        mut on_sentence: F,
+        mut on_tool_call: T,
+    ) -> CoraReply
+    where
+        F: FnMut(String),
+        T: FnMut(&[ShipCommandCall]) -> Vec<ToolExecutionResult>,
+    {
+        let context_block = state.to_prompt_context_with_salvage(cfg.copilot.salvage_alerts_enabled);
         self.debug.last_prompt_context = context_block.clone();
+        self.debug.last_tool_calls.clear();
+
+        let max_tokens = match cfg.copilot.response_length.as_str() {
+            "short" => 380,
+            "detailed" => 1600,
+            _ => 950,
+        };
 
         let order = provider_order(cfg);
         if order.is_empty() {
@@ -486,6 +747,7 @@ impl CoraBrain {
                 model: "none".into(),
                 ttft_ms: 0,
                 latency_ms: 0,
+                executed_tools: Vec::new(),
                 error: Some(
                     "Kein KI-API-Key konfiguriert (weder OpenAI/Groq noch Gemini – siehe Einstellungen oder .env).".into(),
                 ),
@@ -493,6 +755,9 @@ impl CoraBrain {
         }
 
         let mut errors = Vec::new();
+        let mut captured_transcript = String::new();
+        let mut captured_stt_ms: u64 = 0;
+
         for (idx, provider) in order.iter().enumerate() {
             let has_fallback = idx + 1 < order.len();
             match provider {
@@ -505,6 +770,8 @@ impl CoraBrain {
                     match self.transcribe_openai_whisper(cfg, wav_bytes) {
                         Ok(transcript) if !transcript.trim().is_empty() => {
                             let stt_ms = t_stt.elapsed().as_millis() as u64;
+                            captured_transcript = transcript.clone();
+                            captured_stt_ms = stt_ms;
                             tracing::info!(
                                 target: "brain",
                                 "Whisper STT ({}, {} ms): \"{}\"",
@@ -521,13 +788,15 @@ impl CoraBrain {
                             let chat_res = self.stream_openai_chat(
                                 cfg,
                                 &prompt_text,
-                                650,
+                                max_tokens,
+                                tools,
                                 |delta| {
                                     full_speech.push_str(delta);
                                     for sent in splitter.push(delta) {
                                         on_sentence(sent);
                                     }
                                 },
+                                &mut on_tool_call,
                             );
                             if chat_res.error.is_none() {
                                 if let Some(tail) = splitter.flush() {
@@ -541,6 +810,7 @@ impl CoraBrain {
                                     model: chat_res.model,
                                     ttft_ms: stt_ms + chat_res.ttft_ms,
                                     latency_ms: stt_ms + chat_res.latency_ms,
+                                    executed_tools: chat_res.executed_tools,
                                     error: None,
                                 };
                             }
@@ -558,11 +828,55 @@ impl CoraBrain {
                     }
                 }
                 ProviderKind::Gemini => {
+                    // If Whisper already gave us a clean transcript, send text directly to Gemini
+                    // (much faster than re-uploading WAV and keeps exact transcript!).
+                    if !captured_transcript.is_empty() {
+                        let prompt_text = format!(
+                            "{context_block}\n\nPilot ({}) sagt über Funk:\n{captured_transcript}",
+                            cfg.pilot.name
+                        );
+                        let mut splitter = SentenceSplitter::new();
+                        let mut full_speech = String::new();
+                        let reply = self.stream_gemini(
+                            cfg,
+                            false,
+                            vec![json!({ "text": prompt_text })],
+                            max_tokens,
+                            !has_fallback,
+                            tools,
+                            |delta| {
+                                full_speech.push_str(delta);
+                                for sent in splitter.push(delta) {
+                                    on_sentence(sent);
+                                }
+                            },
+                            &mut on_tool_call,
+                        );
+                        if reply.error.is_none() {
+                            if let Some(tail) = splitter.flush() {
+                                on_sentence(tail);
+                            }
+                            let speech = full_speech.trim().to_string();
+                            self.append_history(captured_transcript.clone(), speech.clone());
+                            return CoraReply {
+                                speech,
+                                transcript: captured_transcript,
+                                ttft_ms: captured_stt_ms + reply.ttft_ms,
+                                latency_ms: captured_stt_ms + reply.latency_ms,
+                                ..reply
+                            };
+                        }
+                        if let Some(err) = reply.error {
+                            errors.push(err);
+                        }
+                        continue;
+                    }
+
                     let b64 = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
                     let parts = vec![
                         json!({
                             "text": format!(
-                                "{context_block}\n\nHöre dir die folgende Sprachnachricht von {} im Cockpit an und antworte exakt im Format:\nTRANSCRIPT: <Transkription>\nSPEECH: <Antwort als {}>",
+                                "{context_block}\n\nHöre dir die folgende Sprachnachricht von {} im Cockpit an. Falls es ein expliziter Steuerbefehl ist, rufe `execute_ship_commands` auf (mit `pilot_transcript`). Antworte sonst exakt im Format:\nTRANSCRIPT: <Transkription>\nSPEECH: <Antwort als {}>",
                                 cfg.pilot.name, cfg.copilot.name
                             )
                         }),
@@ -578,28 +892,35 @@ impl CoraBrain {
                         cfg,
                         true,
                         parts,
-                        650,
+                        max_tokens,
                         !has_fallback,
+                        tools,
                         |delta| {
                             for sent in parser.push(delta) {
                                 on_sentence(sent);
                             }
                         },
+                        &mut on_tool_call,
                     );
                     if reply.error.is_none() {
-                        let (transcript, speech, tail) = parser.finish();
+                        let (parsed_transcript, speech, tail) = parser.finish();
                         if let Some(t) = tail {
                             on_sentence(t);
                         }
-                        let logged = if transcript.is_empty() {
+                        let final_transcript = if !parsed_transcript.is_empty() {
+                            parsed_transcript
+                        } else {
+                            reply.transcript.clone()
+                        };
+                        let logged = if final_transcript.is_empty() {
                             "[Sprachnachricht]".to_string()
                         } else {
-                            transcript.clone()
+                            final_transcript.clone()
                         };
                         self.append_history(logged, speech.clone());
                         return CoraReply {
                             speech,
-                            transcript,
+                            transcript: final_transcript,
                             ..reply
                         };
                     }
@@ -610,12 +931,15 @@ impl CoraBrain {
             }
         }
 
+        // Preserve any Whisper transcript even on LLM error so the daemon can invoke
+        // the Local Fast-Path Fallback!
         CoraReply {
             speech: String::new(),
-            transcript: String::new(),
+            transcript: captured_transcript,
             model: "none".into(),
             ttft_ms: 0,
             latency_ms: 0,
+            executed_tools: Vec::new(),
             error: Some(errors.join(" | ")),
         }
     }
@@ -640,29 +964,47 @@ impl CoraBrain {
         }
         self.last_proactive = Some(Instant::now());
 
-        let context_block = state.to_prompt_context();
+        let context_block = state.to_prompt_context_with_salvage(cfg.copilot.salvage_alerts_enabled);
+        let (event_hint, event_tokens) = match cfg.copilot.response_length.as_str() {
+            "short" => ("einen einzigen, 1 Satz kurzen", 260),
+            "detailed" => ("einen 2–4 Sätze langen, lebendigen", 700),
+            _ => ("einen 1–3 Sätze kurzen, schlagfertigen", 480),
+        };
         let prompt_text = format!(
-            "{context_block}\n\nLIVE-EREIGNIS IM SPIEL [{}]: {}\nGib dazu einen einzigen, maximal 1–2 Sätze kurzen, schlagfertigen Co-Pilot-Kommentar für {}s Headset ab.",
+            "{context_block}\n\nLIVE-EREIGNIS IM SPIEL [{}]: {}\nGib dazu {event_hint} Co-Pilot-Kommentar für {}s Headset ab.",
             event.timestamp, event.summary, cfg.pilot.name
         );
         self.debug.last_prompt_context = context_block;
+        self.debug.last_tool_calls.clear();
 
-        let reply = self.dispatch_text_stream(cfg, &prompt_text, 400, &mut on_sentence);
+        // Safety invariant: proactive Game.log events NEVER receive ship-control tools!
+        let mut no_tools = |_: &[ShipCommandCall]| Vec::new();
+        let reply = self.dispatch_text_stream(
+            cfg,
+            &prompt_text,
+            event_tokens,
+            None,
+            &mut on_sentence,
+            &mut no_tools,
+        );
         if reply.error.is_none() {
             self.append_history(format!("[Event] {}", event.summary), reply.speech.clone());
         }
         Some(reply)
     }
 
-    fn dispatch_text_stream<F>(
+    fn dispatch_text_stream<F, T>(
         &mut self,
         cfg: &AppConfig,
         prompt_text: &str,
         max_tokens: u32,
+        tools: Option<&ToolSpec>,
         on_sentence: &mut F,
+        on_tool_call: &mut T,
     ) -> CoraReply
     where
         F: FnMut(String),
+        T: FnMut(&[ShipCommandCall]) -> Vec<ToolExecutionResult>,
     {
         let order = provider_order(cfg);
         if order.is_empty() {
@@ -672,6 +1014,7 @@ impl CoraBrain {
                 model: "none".into(),
                 ttft_ms: 0,
                 latency_ms: 0,
+                executed_tools: Vec::new(),
                 error: Some(
                     "Kein KI-API-Key konfiguriert (weder OpenAI/Groq noch Gemini – siehe Einstellungen oder .env).".into(),
                 ),
@@ -685,26 +1028,33 @@ impl CoraBrain {
             let mut full_speech = String::new();
 
             let reply = match provider {
-                ProviderKind::OpenAi => {
-                    self.stream_openai_chat(cfg, prompt_text, max_tokens, |delta| {
-                        full_speech.push_str(delta);
-                        for sent in splitter.push(delta) {
-                            on_sentence(sent);
-                        }
-                    })
-                }
-                ProviderKind::Gemini => self.stream_gemini(
+                ProviderKind::OpenAi => self.stream_openai_chat(
                     cfg,
-                    false,
-                    vec![json!({ "text": prompt_text })],
+                    prompt_text,
                     max_tokens,
-                    !has_fallback,
+                    tools,
                     |delta| {
                         full_speech.push_str(delta);
                         for sent in splitter.push(delta) {
                             on_sentence(sent);
                         }
                     },
+                    on_tool_call,
+                ),
+                ProviderKind::Gemini => self.stream_gemini(
+                    cfg,
+                    false,
+                    vec![json!({ "text": prompt_text })],
+                    max_tokens,
+                    !has_fallback,
+                    tools,
+                    |delta| {
+                        full_speech.push_str(delta);
+                        for sent in splitter.push(delta) {
+                            on_sentence(sent);
+                        }
+                    },
+                    on_tool_call,
                 ),
             };
 
@@ -733,6 +1083,7 @@ impl CoraBrain {
             model: "none".into(),
             ttft_ms: 0,
             latency_ms: 0,
+            executed_tools: Vec::new(),
             error: Some(errors.join(" | ")),
         }
     }
@@ -778,38 +1129,19 @@ impl CoraBrain {
         Ok(val["text"].as_str().unwrap_or("").trim().to_string())
     }
 
-    fn stream_openai_chat<F>(
-        &mut self,
+    fn send_openai_stream_once<F>(
+        &self,
         cfg: &AppConfig,
-        prompt_text: &str,
-        max_tokens: u32,
-        mut on_delta: F,
-    ) -> CoraReply
+        url: &str,
+        payload: &Value,
+        t0: Instant,
+        ttft_ms: &mut Option<u64>,
+        on_delta: &mut F,
+    ) -> Result<(String, Vec<OpenAiToolCallAccum>), (u16, String)>
     where
         F: FnMut(&str),
     {
-        let base = cfg.openai.base_url.trim().trim_end_matches('/');
-        let model = cfg.openai.model.trim().to_string();
-        let url = format!("{base}/chat/completions");
-        let system_prompt = Self::build_system_prompt(cfg, false);
-
-        let mut messages: Vec<Value> = Vec::with_capacity(self.history.len() + 2);
-        messages.push(json!({ "role": "system", "content": system_prompt }));
-        for item in &self.history {
-            messages.push(json!({ "role": item.role, "content": item.text }));
-        }
-        messages.push(json!({ "role": "user", "content": prompt_text }));
-
-        let payload = json!({
-            "model": model,
-            "messages": messages,
-            "temperature": 0.75,
-            "max_tokens": max_tokens,
-            "stream": true,
-        });
-
-        let t0 = Instant::now();
-        let mut req = self.client.post(&url).json(&payload);
+        let mut req = self.client.post(url).json(payload);
         if !cfg.openai.api_key.trim().is_empty() {
             req = req.header(
                 "Authorization",
@@ -817,20 +1149,7 @@ impl CoraBrain {
             );
         }
 
-        let resp = match req.send() {
-            Ok(r) => r,
-            Err(e) => {
-                return CoraReply {
-                    speech: String::new(),
-                    transcript: String::new(),
-                    model: model.clone(),
-                    ttft_ms: 0,
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    error: Some(format!("{model}: {e}")),
-                };
-            }
-        };
-
+        let resp = req.send().map_err(|e| (0u16, format!("{e}")))?;
         let status = resp.status().as_u16();
         if status != 200 {
             let body = resp.text().unwrap_or_default();
@@ -843,22 +1162,15 @@ impl CoraBrain {
                 .next()
                 .unwrap_or("")
                 .chars()
-                .take(140)
+                .take(160)
                 .collect();
-            return CoraReply {
-                speech: String::new(),
-                transcript: String::new(),
-                model: model.clone(),
-                ttft_ms: 0,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                error: Some(format!("{model} HTTP {status}: {short}")),
-            };
+            return Err((status, short));
         }
 
         let mut reader = BufReader::new(resp);
         let mut line = String::new();
         let mut raw_accum = String::new();
-        let mut ttft_ms: Option<u64> = None;
+        let mut tool_map: BTreeMap<usize, OpenAiToolCallAccum> = BTreeMap::new();
 
         while let Ok(n) = reader.read_line(&mut line) {
             if n == 0 {
@@ -871,16 +1183,221 @@ impl CoraBrain {
                     break;
                 }
                 if !data.is_empty()
-                    && let Some(txt) = extract_openai_sse_delta(data)
+                    && let Some(chunk) = parse_openai_sse_chunk(data)
                 {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                    if let Some(txt) = chunk.content {
+                        if ttft_ms.is_none() {
+                            *ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                        }
+                        raw_accum.push_str(&txt);
+                        on_delta(&txt);
                     }
-                    raw_accum.push_str(&txt);
-                    on_delta(&txt);
+                    if !chunk.tool_deltas.is_empty() {
+                        accumulate_openai_tool_deltas(&mut tool_map, chunk.tool_deltas);
+                    }
                 }
             }
             line.clear();
+        }
+
+        let calls: Vec<OpenAiToolCallAccum> = tool_map
+            .into_values()
+            .filter(|tc| !tc.name.trim().is_empty())
+            .collect();
+        Ok((raw_accum, calls))
+    }
+
+    fn stream_openai_chat<F, T>(
+        &mut self,
+        cfg: &AppConfig,
+        prompt_text: &str,
+        max_tokens: u32,
+        tools: Option<&ToolSpec>,
+        mut on_delta: F,
+        on_tool_call: &mut T,
+    ) -> CoraReply
+    where
+        F: FnMut(&str),
+        T: FnMut(&[ShipCommandCall]) -> Vec<ToolExecutionResult>,
+    {
+        let base = cfg.openai.base_url.trim().trim_end_matches('/');
+        let model = cfg.openai.model.trim().to_string();
+        let url = format!("{base}/chat/completions");
+        let system_prompt = Self::build_system_prompt(cfg, false, tools);
+
+        let mut messages: Vec<Value> = Vec::with_capacity(self.history.len() + 2);
+        messages.push(json!({ "role": "system", "content": system_prompt }));
+        for item in &self.history {
+            messages.push(json!({ "role": item.role, "content": item.text }));
+        }
+        messages.push(json!({ "role": "user", "content": prompt_text }));
+
+        let build_payload = |msgs: &[Value], include_tools: bool| -> Value {
+            let mut p = json!({
+                "model": model,
+                "messages": msgs,
+                "temperature": 0.75,
+                "max_tokens": max_tokens,
+                "stream": true,
+            });
+            if include_tools && let Some(spec) = tools {
+                p["tools"] = spec.openai_tools.clone();
+                p["tool_choice"] = json!("auto");
+            }
+            p
+        };
+
+        let t0 = Instant::now();
+        let mut ttft_ms: Option<u64> = None;
+
+        // Turn 1 (with tools when enabled; auto-retry once without tools on HTTP 400 so
+        // models without tool-calling support never break chat).
+        let payload_t1 = build_payload(&messages, tools.is_some());
+        let turn1 = match self.send_openai_stream_once(
+            cfg,
+            &url,
+            &payload_t1,
+            t0,
+            &mut ttft_ms,
+            &mut on_delta,
+        ) {
+            Ok(ok) => ok,
+            Err((400, msg)) if tools.is_some() => {
+                tracing::warn!(
+                    target: "brain",
+                    "OpenAI/Groq Endpoint ({model}) lehnte Tool-Calling mit HTTP 400 ab ({msg}) – wiederhole ohne Tools"
+                );
+                let plain_system = Self::build_system_prompt(cfg, false, None);
+                messages[0] = json!({ "role": "system", "content": plain_system });
+                let fallback_payload = build_payload(&messages, false);
+                match self.send_openai_stream_once(
+                    cfg,
+                    &url,
+                    &fallback_payload,
+                    t0,
+                    &mut ttft_ms,
+                    &mut on_delta,
+                ) {
+                    Ok(ok) => ok,
+                    Err((st, e)) => {
+                        return CoraReply {
+                            speech: String::new(),
+                            transcript: String::new(),
+                            model: model.clone(),
+                            ttft_ms: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            executed_tools: Vec::new(),
+                            error: Some(if st > 0 {
+                                format!("{model} HTTP {st}: {e}")
+                            } else {
+                                format!("{model}: {e}")
+                            }),
+                        };
+                    }
+                }
+            }
+            Err((st, e)) => {
+                return CoraReply {
+                    speech: String::new(),
+                    transcript: String::new(),
+                    model: model.clone(),
+                    ttft_ms: 0,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    executed_tools: Vec::new(),
+                    error: Some(if st > 0 {
+                        format!("{model} HTTP {st}: {e}")
+                    } else {
+                        format!("{model}: {e}")
+                    }),
+                };
+            }
+        };
+
+        let (mut raw_accum, tool_calls) = turn1;
+        let mut executed_summary = Vec::new();
+
+        // Turn 2: execute ship commands and stream spoken confirmation
+        if !tool_calls.is_empty() {
+            let mut assistant_tool_calls = Vec::with_capacity(tool_calls.len());
+            let mut tool_messages = Vec::with_capacity(tool_calls.len());
+            let mut all_results: Vec<ToolExecutionResult> = Vec::new();
+
+            for (idx, tc) in tool_calls.iter().enumerate() {
+                let call_id = if tc.id.trim().is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    tc.id.clone()
+                };
+                let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let (cmds, _) = parse_ship_commands_args(&args_val);
+                let results = if tc.name == "execute_ship_commands" && !cmds.is_empty() {
+                    on_tool_call(&cmds)
+                } else if !cmds.is_empty() {
+                    on_tool_call(&cmds)
+                } else {
+                    vec![ToolExecutionResult {
+                        action_id: tc.name.clone(),
+                        action_name: tc.name.clone(),
+                        ok: false,
+                        outcome: "error".into(),
+                        message: "Keine gültigen Aktions-IDs im Tool-Aufruf übergeben.".into(),
+                    }]
+                };
+
+                all_results.extend(results.clone());
+                assistant_tool_calls.push(json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.as_str() }
+                    }
+                }));
+                tool_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": serde_json::to_string(&results).unwrap_or_else(|_| "[]".into()),
+                }));
+            }
+
+            executed_summary = summarize_tool_results(&all_results);
+            self.debug.last_tool_calls = executed_summary.join(", ");
+
+            messages.push(json!({
+                "role": "assistant",
+                "content": if raw_accum.trim().is_empty() { Value::Null } else { json!(raw_accum) },
+                "tool_calls": assistant_tool_calls,
+            }));
+            messages.extend(tool_messages);
+
+            let payload_t2 = build_payload(&messages, false);
+            match self.send_openai_stream_once(
+                cfg,
+                &url,
+                &payload_t2,
+                t0,
+                &mut ttft_ms,
+                &mut on_delta,
+            ) {
+                Ok((t2_text, _)) => {
+                    if !raw_accum.is_empty() && !t2_text.is_empty() {
+                        raw_accum.push(' ');
+                    }
+                    raw_accum.push_str(&t2_text);
+                }
+                Err((st, e)) => {
+                    tracing::warn!(
+                        target: "brain",
+                        "OpenAI Tool-Turn-2 fehlgeschlagen ({st}: {e}) – nutze lokale Bestätigung"
+                    );
+                    let fallback_text = format_local_tool_confirmation(&all_results);
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
+                    raw_accum.push_str(&fallback_text);
+                    on_delta(&fallback_text);
+                }
+            }
         }
 
         let latency_ms = t0.elapsed().as_millis() as u64;
@@ -892,6 +1409,7 @@ impl CoraBrain {
                 model,
                 ttft_ms: ttft,
                 latency_ms,
+                executed_tools: executed_summary,
                 error: Some("Leerer SSE-Stream vom OpenAI-kompatiblen Endpoint".into()),
             };
         }
@@ -906,6 +1424,7 @@ impl CoraBrain {
             model,
             ttft_ms: ttft,
             latency_ms,
+            executed_tools: executed_summary,
             error: None,
         }
     }
@@ -927,17 +1446,21 @@ impl CoraBrain {
         self.debug.history_turns = self.history.len() / 2;
     }
 
-    fn stream_gemini<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn stream_gemini<F, T>(
         &mut self,
         cfg: &AppConfig,
         audio_mode: bool,
         current_parts: Vec<Value>,
         max_tokens: u32,
         allow_retry_pass: bool,
+        tools: Option<&ToolSpec>,
         mut on_delta: F,
+        on_tool_call: &mut T,
     ) -> CoraReply
     where
         F: FnMut(&str),
+        T: FnMut(&[ShipCommandCall]) -> Vec<ToolExecutionResult>,
     {
         let api_key = cfg.gemini.api_key.trim();
         if api_key.is_empty() {
@@ -947,11 +1470,12 @@ impl CoraBrain {
                 model: "none".into(),
                 ttft_ms: 0,
                 latency_ms: 0,
+                executed_tools: Vec::new(),
                 error: Some("Kein GEMINI_API_KEY konfiguriert.".into()),
             };
         }
 
-        let system_prompt = Self::build_system_prompt(cfg, audio_mode);
+        let system_prompt = Self::build_system_prompt(cfg, audio_mode, tools);
         let mut contents: Vec<Value> = self
             .history
             .iter()
@@ -972,7 +1496,7 @@ impl CoraBrain {
             "parts": current_parts
         }));
 
-        let make_payload = |mode: ThinkingMode| -> Value {
+        let make_payload = |mode: ThinkingMode, turn_contents: &[Value], with_tools: bool| -> Value {
             let mut gen_cfg = json!({
                 "temperature": 0.75,
                 "maxOutputTokens": max_tokens,
@@ -986,11 +1510,19 @@ impl CoraBrain {
                 }
                 ThinkingMode::None => {}
             }
-            json!({
+            let mut body = json!({
                 "system_instruction": { "parts": [{ "text": system_prompt }] },
-                "contents": contents,
+                "contents": turn_contents,
                 "generationConfig": gen_cfg,
-            })
+            });
+            if with_tools && let Some(spec) = tools {
+                body["tools"] = if audio_mode {
+                    spec.gemini_tools_audio.clone()
+                } else {
+                    spec.gemini_tools_text.clone()
+                };
+            }
+            body
         };
 
         let mut errors = Vec::new();
@@ -1021,7 +1553,7 @@ impl CoraBrain {
                         .client
                         .post(&url)
                         .header("x-goog-api-key", api_key)
-                        .json(&make_payload(mode))
+                        .json(&make_payload(mode, &contents, tools.is_some()))
                         .send();
 
                     match res {
@@ -1058,6 +1590,8 @@ impl CoraBrain {
                             let mut line = String::new();
                             let mut raw_accum = String::new();
                             let mut ttft_ms: Option<u64> = None;
+                            let mut model_parts: Vec<Value> = Vec::new();
+                            let mut fn_calls: Vec<(String, Value)> = Vec::new();
 
                             while let Ok(n) = reader.read_line(&mut line) {
                                 if n == 0 {
@@ -1073,7 +1607,22 @@ impl CoraBrain {
                                             val["candidates"][0]["content"]["parts"].as_array()
                                     {
                                         for p in parts {
+                                            if p["functionCall"].is_object() {
+                                                let name = p["functionCall"]["name"]
+                                                    .as_str()
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                let args = p["functionCall"]["args"].clone();
+                                                if !name.is_empty() {
+                                                    fn_calls.push((name, args));
+                                                    model_parts.push(p.clone());
+                                                }
+                                                continue;
+                                            }
                                             if p["thought"].as_bool().unwrap_or(false) {
+                                                if p.get("thoughtSignature").is_some() {
+                                                    model_parts.push(p.clone());
+                                                }
                                                 continue;
                                             }
                                             if let Some(txt) = p["text"].as_str()
@@ -1091,6 +1640,113 @@ impl CoraBrain {
                                 line.clear();
                             }
 
+                            let mut extracted_transcript = String::new();
+                            let mut executed_summary = Vec::new();
+
+                            // Turn 2 for Gemini Function Calling
+                            if !fn_calls.is_empty() {
+                                let mut all_results: Vec<ToolExecutionResult> = Vec::new();
+                                let mut fn_resp_parts: Vec<Value> = Vec::with_capacity(fn_calls.len());
+
+                                for (fn_name, args) in &fn_calls {
+                                    let (cmds, maybe_tr) = parse_ship_commands_args(args);
+                                    if let Some(tr) = maybe_tr
+                                        && extracted_transcript.is_empty()
+                                    {
+                                        extracted_transcript = tr;
+                                    }
+                                    let results = if !cmds.is_empty() {
+                                        on_tool_call(&cmds)
+                                    } else {
+                                        vec![ToolExecutionResult {
+                                            action_id: fn_name.clone(),
+                                            action_name: fn_name.clone(),
+                                            ok: false,
+                                            outcome: "error".into(),
+                                            message: "Keine gültigen Aktions-IDs übergeben.".into(),
+                                        }]
+                                    };
+                                    all_results.extend(results.clone());
+                                    fn_resp_parts.push(json!({
+                                        "functionResponse": {
+                                            "name": fn_name,
+                                            "response": { "results": results }
+                                        }
+                                    }));
+                                }
+
+                                executed_summary = summarize_tool_results(&all_results);
+                                self.debug.last_tool_calls = executed_summary.join(", ");
+
+                                let mut turn2_contents = contents.clone();
+                                turn2_contents.push(json!({
+                                    "role": "model",
+                                    "parts": model_parts,
+                                }));
+                                turn2_contents.push(json!({
+                                    "role": "user",
+                                    "parts": fn_resp_parts,
+                                }));
+
+                                let res2 = self
+                                    .client
+                                    .post(&url)
+                                    .header("x-goog-api-key", api_key)
+                                    .json(&make_payload(mode, &turn2_contents, false))
+                                    .send();
+
+                                let mut got_turn2_text = false;
+                                if let Ok(resp2) = res2
+                                    && resp2.status().as_u16() == 200
+                                {
+                                    let mut reader2 = BufReader::new(resp2);
+                                    let mut line2 = String::new();
+                                    while let Ok(n) = reader2.read_line(&mut line2) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        let trimmed = line2.trim();
+                                        if let Some(json_str) = trimmed.strip_prefix("data:") {
+                                            let payload = json_str.trim();
+                                            if !payload.is_empty()
+                                                && payload != "[DONE]"
+                                                && let Ok(val) = serde_json::from_str::<Value>(payload)
+                                                && let Some(parts) =
+                                                    val["candidates"][0]["content"]["parts"]
+                                                        .as_array()
+                                            {
+                                                for p in parts {
+                                                    if p["thought"].as_bool().unwrap_or(false) {
+                                                        continue;
+                                                    }
+                                                    if let Some(txt) = p["text"].as_str()
+                                                        && !txt.is_empty()
+                                                    {
+                                                        if ttft_ms.is_none() {
+                                                            ttft_ms =
+                                                                Some(t0.elapsed().as_millis() as u64);
+                                                        }
+                                                        got_turn2_text = true;
+                                                        raw_accum.push_str(txt);
+                                                        on_delta(txt);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        line2.clear();
+                                    }
+                                }
+
+                                if !got_turn2_text {
+                                    let fallback_text = format_local_tool_confirmation(&all_results);
+                                    if ttft_ms.is_none() {
+                                        ttft_ms = Some(t0.elapsed().as_millis() as u64);
+                                    }
+                                    raw_accum.push_str(&fallback_text);
+                                    on_delta(&fallback_text);
+                                }
+                            }
+
                             let latency_ms = t0.elapsed().as_millis() as u64;
                             let ttft = ttft_ms.unwrap_or(latency_ms);
                             if raw_accum.trim().is_empty() {
@@ -1104,10 +1760,11 @@ impl CoraBrain {
 
                             return CoraReply {
                                 speech: raw_accum.trim().to_string(),
-                                transcript: String::new(),
+                                transcript: extracted_transcript,
                                 model,
                                 ttft_ms: ttft,
                                 latency_ms,
+                                executed_tools: executed_summary,
                                 error: None,
                             };
                         }
@@ -1140,6 +1797,7 @@ impl CoraBrain {
             model: "none".into(),
             ttft_ms: 0,
             latency_ms: 0,
+            executed_tools: Vec::new(),
             error: Some(summary),
         }
     }
@@ -1183,10 +1841,8 @@ mod tests {
     #[test]
     fn openai_sse_delta_and_whisper_multipart_and_provider_routing() {
         let chunk = r#"{"choices":[{"delta":{"content":"Alles klar!"}}]}"#;
-        assert_eq!(
-            extract_openai_sse_delta(chunk).as_deref(),
-            Some("Alles klar!")
-        );
+        let parsed = parse_openai_sse_chunk(chunk).unwrap();
+        assert_eq!(parsed.content.as_deref(), Some("Alles klar!"));
 
         let (ct, body) = build_whisper_multipart(b"RIFFtest", "whisper-large-v3-turbo", "de");
         assert!(ct.starts_with("multipart/form-data; boundary="));
@@ -1210,5 +1866,60 @@ mod tests {
             provider_order(&cfg),
             vec![ProviderKind::Gemini, ProviderKind::OpenAi]
         );
+    }
+
+    #[test]
+    fn openai_sse_tool_call_streaming_and_arg_parsing() {
+        let mut map = BTreeMap::new();
+        let c1 = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"execute_ship_commands","arguments":"{\"commands\":[{\"action_id\":"}}]}}]}"#;
+        let c2 = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"landing_gear\"},{\"action_id\":\"power_shields\",\"repeat\":3}]}"}}]}}]}"#;
+
+        accumulate_openai_tool_deltas(&mut map, parse_openai_sse_chunk(c1).unwrap().tool_deltas);
+        accumulate_openai_tool_deltas(&mut map, parse_openai_sse_chunk(c2).unwrap().tool_deltas);
+
+        let tc = map.get(&0).unwrap();
+        assert_eq!(tc.id, "call_abc");
+        assert_eq!(tc.name, "execute_ship_commands");
+        let val: Value = serde_json::from_str(&tc.arguments).unwrap();
+        let (cmds, _) = parse_ship_commands_args(&val);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].action_id, "landing_gear");
+        assert_eq!(cmds[0].repeat, None);
+        assert_eq!(cmds[1].action_id, "power_shields");
+        assert_eq!(cmds[1].repeat, Some(3));
+    }
+
+    #[test]
+    fn gemini_tool_args_with_pilot_transcript_and_local_confirmation() {
+        let args = json!({
+            "pilot_transcript": "Fahrwerk raus und Schilde nach vorne",
+            "commands": [
+                { "action_id": "landing_gear" },
+                { "action_id": "shields_front", "repeat": 2 }
+            ]
+        });
+        let (cmds, tr) = parse_ship_commands_args(&args);
+        assert_eq!(tr.as_deref(), Some("Fahrwerk raus und Schilde nach vorne"));
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[1].repeat, Some(2));
+
+        let msg = format_local_tool_confirmation(&[
+            ToolExecutionResult {
+                action_id: "landing_gear".into(),
+                action_name: "Fahrwerk umschalten".into(),
+                ok: true,
+                outcome: "executed".into(),
+                message: "Ausgeführt".into(),
+            },
+            ToolExecutionResult {
+                action_id: "self_destruct".into(),
+                action_name: "GESPERRT".into(),
+                ok: false,
+                outcome: "blocked".into(),
+                message: "Blockiert: Selbstzerstörung".into(),
+            },
+        ]);
+        assert!(msg.contains("Fahrwerk umschalten"));
+        assert!(msg.contains("Blockiert"));
     }
 }
