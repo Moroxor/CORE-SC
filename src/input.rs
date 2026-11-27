@@ -11,7 +11,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::time::Duration;
 
 /// Physical keyboard keys mapped to Linux evdev keycodes (`linux/input-event-codes.h`).
 /// On Windows (future `SendInput`), this enum maps cleanly 1:1 to hardware scan codes.
@@ -134,6 +133,7 @@ pub enum KeyCode {
 }
 
 impl KeyCode {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const ALL: &'static [KeyCode] = &[
         Self::Esc,
         Self::Num1,
@@ -251,6 +251,7 @@ impl KeyCode {
     ];
 
     #[inline]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn evdev_code(self) -> u16 {
         self as u16
     }
@@ -773,6 +774,7 @@ mod linux_backends {
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     const EV_SYN: u16 = 0x00;
     const EV_KEY: u16 = 0x01;
