@@ -1,6 +1,6 @@
 [package]
 name = "core-sc"
-version = "0.2.0-beta"
+version = "0.3.0-beta"
 edition = "2024"
 description = "CORE-SC — Cockpit Runtime & Event-engine for Star Citizen (Daemon + 0-FPS-Idle egui GUI + UEX Corp API 2.0 + Wayland uinput Ship Controls + Google Cloud / Pocket TTS)"
 license = "GPL-3.0-or-later"

@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "core-sc"
-version = "0.2.0-beta"
+version = "0.3.0-beta"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
