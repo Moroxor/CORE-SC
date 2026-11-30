@@ -14,7 +14,7 @@ impl Tokenizer {
             || tokenizer_path.split('@').next().unwrap_or("").ends_with(".json");
         if !is_json {
             bail!(
-                "Tokenizer '{kind}' ({tokenizer_path}) benötigt SentencePiece; Cora-SC nutzt reine Rust JSON-Tokenizer."
+                "Tokenizer '{kind}' ({tokenizer_path}) benötigt SentencePiece; CORE-SC nutzt reine Rust JSON-Tokenizer."
             );
         }
         let local_path = super::download::download_if_necessary(tokenizer_path)?;

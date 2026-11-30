@@ -165,7 +165,7 @@ impl UexHttpClient {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(25))
-            .user_agent(format!("Cora-SC/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("CORE-SC/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {

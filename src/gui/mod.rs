@@ -2,7 +2,7 @@
 //!
 //! Architectural guarantees:
 //! - Zero AI logic, zero TTS loading, zero `Game.log` access, zero `cpal` audio inside this module.
-//! - Communicates exclusively with `cora-sc daemon` over `crate::ipc::IpcStream` (NDJSON).
+//! - Communicates exclusively with `core-sc daemon` over `crate::ipc::IpcStream` (NDJSON).
 //! - ZERO `ctx.request_repaint()` / `ctx.request_repaint_after(...)` calls inside `eframe::App::update()`.
 //! - ZERO `ui.spinner()` widgets and ZERO ticking uptime clocks.
 //! - Background socket reader thread blocks on `BufReader::read_line` (0% CPU) and wakes `egui`
@@ -46,14 +46,14 @@ use trade_tab::{TradeSubTab, TradeUiState};
 pub fn run_gui(socket_path: PathBuf) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Cora-SC — Star Citizen Cockpit Co-Pilot")
+            .with_title("CORE-SC — Cockpit Runtime & Event-engine for Star Citizen")
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([920.0, 600.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Cora-SC",
+        "CORE-SC",
         options,
         Box::new(move |cc| {
             apply_shadow_monarch_theme(&cc.egui_ctx);
@@ -517,7 +517,7 @@ impl CockpitApp {
 
     fn copilot_title(&self) -> &str {
         let name = self.config.copilot.name.trim();
-        if name.is_empty() { "Cora-SC" } else { name }
+        if name.is_empty() { "CORE-SC" } else { name }
     }
 }
 
@@ -531,7 +531,7 @@ impl eframe::App for CockpitApp {
         self.drain_ipc_updates();
 
         // 1. Top Panel: Status bar, quick controls, tab selector, disconnect/ack banners
-        egui::TopBottomPanel::top("cora_top_panel")
+        egui::TopBottomPanel::top("core_top_panel")
             .frame(
                 egui::Frame::default()
                     .fill(BG_CARD)

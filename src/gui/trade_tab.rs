@@ -179,7 +179,7 @@ impl CockpitApp {
 
                 ui.add_space(10.0);
 
-                // 3. Result Table (updated by GUI search OR by Cora's Voice/Chat UEX tool calls!)
+                // 3. Result Table (updated by GUI search OR by Co-Pilot Voice/Chat UEX tool calls!)
                 if let Some(result) = self.last_uex_result.clone() {
                     self.render_uex_result_card(ui, &result);
                 } else {
@@ -187,7 +187,7 @@ impl CockpitApp {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(
-                                "Noch keine UEX-Abfrage ausgeführt. Starte oben eine Suche oder frag Cora per Funk/Chat nach Preisen, Routen, Schiffen, Komponenten oder Raffinerien — die Ergebnisse landen automatisch hier.",
+                                "Noch keine UEX-Abfrage ausgeführt. Starte oben eine Suche oder frag deinen Co-Piloten per Funk/Chat nach Preisen, Routen, Schiffen, Komponenten oder Raffinerien — die Ergebnisse landen automatisch hier.",
                             )
                             .color(TEXT_MUTED),
                         );
@@ -469,7 +469,7 @@ impl CockpitApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(self.connected, subtle_button("🔊 Vorlesen"))
-                        .on_hover_text("Zusammenfassung über Coras Sprachausgabe vorlesen")
+                        .on_hover_text("Zusammenfassung über die Sprachausgabe vorlesen")
                         .clicked()
                     {
                         self.send_cmd(ClientCommand::SpeakTest {

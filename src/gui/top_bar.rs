@@ -217,7 +217,7 @@ impl CockpitApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let msg = if self.connecting {
-                        "Verbindung zum Cora-SC-Daemon wird hergestellt…".to_string()
+                        "Verbindung zum CORE-SC-Daemon wird hergestellt…".to_string()
                     } else {
                         self.disconnect_reason.clone().unwrap_or_else(|| {
                             format!(

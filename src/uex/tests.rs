@@ -259,7 +259,7 @@ fn defensive_uex_wire_parsing_handles_nulls_int_bools_and_rate_limits() {
 
 #[test]
 fn disk_cache_roundtrip_and_30_min_ttl_expiry() {
-    let tmp = std::env::temp_dir().join(format!("cora_uex_cache_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("core_uex_cache_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let cfg = UexConfig::default(); // 30 min price TTL
     let now = Utc::now().timestamp();
@@ -287,7 +287,7 @@ fn disk_cache_roundtrip_and_30_min_ttl_expiry() {
 
 #[test]
 fn alias_matching_and_trade_route_optimizer_respects_ship_budget_illegal_and_outposts() {
-    let tmp = std::env::temp_dir().join(format!("cora_uex_routes_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("core_uex_routes_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let mut mgr = seed_manager_with_fixtures(&tmp);
     let cfg = UexConfig::default();
@@ -366,7 +366,7 @@ fn alias_matching_and_trade_route_optimizer_respects_ship_budget_illegal_and_out
 
 #[test]
 fn llm_tool_schemas_and_dispatch_produce_valid_openai_gemini_payloads() {
-    let tmp = std::env::temp_dir().join(format!("cora_uex_tools_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("core_uex_tools_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let mut mgr = seed_manager_with_fixtures(&tmp);
     let cfg = UexConfig::default();

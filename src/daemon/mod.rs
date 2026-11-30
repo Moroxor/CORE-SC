@@ -1,4 +1,4 @@
-//! Headless Cora-SC daemon: owns Game.log watching, Fleet tracking, Pronunciation dictionary,
+//! Headless CORE-SC daemon: owns Game.log watching, Fleet tracking, Pronunciation dictionary,
 //! Co-Pilot brain, Push-to-Talk microphone capture, persistent cpal audio output, Google Cloud /
 //! embedded Kyutai Pocket TTS streaming, tracing log capture, and multi-client local NDJSON IPC.
 
@@ -12,7 +12,7 @@ mod prompts;
 mod tts_worker;
 mod uex_commands;
 
-use crate::brain::{BrainDebugSnapshot, CoraBrain};
+use crate::brain::{BrainDebugSnapshot, CoreBrain};
 use crate::config::AppConfig;
 use crate::controls::ControlManager;
 use crate::fleet::FleetTracker;
@@ -52,7 +52,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(
-            "info,cora_sc=debug,daemon=debug,ipc=debug,tts=debug,audio=debug,brain=debug,fleet=debug,log_parser=debug,pronunciation=debug,controls=debug,uex=debug",
+            "info,core_sc=debug,daemon=debug,ipc=debug,tts=debug,audio=debug,brain=debug,fleet=debug,log_parser=debug,pronunciation=debug,controls=debug,uex=debug",
         )
     });
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -79,7 +79,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
 
     tracing::info!(
         target: "daemon",
-        "Cora-SC Daemon gestartet (PID {daemon_pid}) auf {} (Basis: {})",
+        "CORE-SC Daemon gestartet (PID {daemon_pid}) auf {} (Basis: {})",
         socket_path.display(),
         base_dir.display()
     );
@@ -144,7 +144,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
         parser,
         watcher: Mutex::new(None),
         fleet: Mutex::new(fleet),
-        brain: Mutex::new(CoraBrain::new()),
+        brain: Mutex::new(CoreBrain::new()),
         brain_debug: Mutex::new(BrainDebugSnapshot::default()),
         pron: Mutex::new(pron),
         controls: Mutex::new(controls),
@@ -168,7 +168,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
         "system",
         "Daemon",
         format!(
-            "Cora-SC Daemon bereit (PID {daemon_pid}). Überwache {}",
+            "CORE-SC Daemon bereit (PID {daemon_pid}). Überwache {}",
             log_path.display()
         ),
         String::new(),
@@ -188,7 +188,7 @@ pub fn run_daemon(base_dir: PathBuf, socket_override: Option<PathBuf>) -> Result
     let ctx_init = ctx.clone();
     let init_log_path = log_path.clone();
     let init_handle = thread::Builder::new()
-        .name("cora-startup".into())
+        .name("core-startup".into())
         .spawn(move || {
             // Open persistent audio output once for the entire daemon lifetime.
             let _ = ctx_init.ensure_audio_out();

@@ -89,10 +89,10 @@ impl PersistentAudioOutput {
         let vol_cb = vol_bits.clone();
 
         let join_handle = thread::Builder::new()
-            .name("cora-audio-out".into())
+            .name("core-audio-out".into())
             .spawn(move || {
                 // Strictly use eprintln! in audio callbacks (never tracing!) to stay realtime-safe.
-                let err_fn = |err| eprintln!("[cora-audio-out] cpal output error: {err}");
+                let err_fn = |err| eprintln!("[core-audio-out] cpal output error: {err}");
 
                 let build_res = match sample_format {
                     cpal::SampleFormat::F32 => device.build_output_stream(
@@ -306,7 +306,7 @@ impl MicRecorder {
         let (result_tx, result_rx) = mpsc::channel::<Result<Vec<u8>>>();
 
         let handle = thread::Builder::new()
-            .name("cora-audio-in".into())
+            .name("core-audio-in".into())
             .spawn(move || {
                 let samples: Arc<Mutex<Vec<f32>>> =
                     Arc::new(Mutex::new(Vec::with_capacity(in_rate as usize * 8)));
@@ -333,7 +333,7 @@ impl MicRecorder {
                     }
                 };
 
-                let err_fn = |err| eprintln!("[cora-audio-in] cpal input error: {err}");
+                let err_fn = |err| eprintln!("[core-audio-in] cpal input error: {err}");
                 let build_res = match sample_format {
                     cpal::SampleFormat::F32 => {
                         let cb = push_mono_and_meter;

@@ -1,4 +1,4 @@
-//! Local Unix-domain-socket IPC contract (NDJSON) between `cora-sc daemon`, `cora-sc gui`, and `cora-sc ctl`.
+//! Local Unix-domain-socket IPC contract (NDJSON) between `core-sc daemon`, `core-sc gui`, and `core-sc ctl`.
 //! On non-Unix targets (Windows), falls back to a loopback TCP listener so the exact same NDJSON protocol works cross-platform.
 
 use crate::brain::BrainDebugSnapshot;
@@ -141,7 +141,7 @@ fn default_uex_catalog_ttl() -> u64 {
     24
 }
 
-/// Commands sent from a client (GUI or `cora-sc ctl`) to the daemon.
+/// Commands sent from a client (GUI or `core-sc ctl`) to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ClientCommand {
@@ -410,7 +410,7 @@ mod unix_transport {
             if socket_path.exists() {
                 if UnixStream::connect(socket_path).is_ok() {
                     anyhow::bail!(
-                        "Ein Cora-SC-Daemon läuft bereits auf {}",
+                        "Ein CORE-SC-Daemon läuft bereits auf {}",
                         socket_path.display()
                     );
                 }
@@ -542,7 +542,7 @@ mod tcp_transport {
     }
 }
 
-/// Sends a single command and waits for either a `FullSnapshot` or `CommandAck` (used by `cora-sc ctl`).
+/// Sends a single command and waits for either a `FullSnapshot` or `CommandAck` (used by `core-sc ctl`).
 pub fn send_one_shot(socket_path: &Path, cmd: &ClientCommand) -> Result<DaemonEvent> {
     send_one_shot_with_timeout(socket_path, cmd, Duration::from_secs(5), false)
 }
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn unix_socket_ndjson_roundtrip() {
-        let sock = std::env::temp_dir().join(format!("cora_ipc_test_{}.sock", std::process::id()));
+        let sock = std::env::temp_dir().join(format!("core_ipc_test_{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = IpcListener::bind(&sock).unwrap();
         assert!(is_daemon_running(&sock));

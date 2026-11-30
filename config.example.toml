@@ -1,4 +1,4 @@
-# Cora-SC configuration template (copy this file to config.toml)
+# CORE-SC configuration template (copy this file to config.toml)
 # Personal values such as API keys, pilot name, or persona belong strictly in config.toml / .env.
 
 [pilot]
@@ -75,7 +75,7 @@ volume = 1.0
 radio_beep = true
 
 [ipc]
-# Empty = default ($XDG_RUNTIME_DIR/cora-sc.sock or /tmp/cora-sc-<user>.sock; loopback TCP on Windows)
+# Empty = default ($XDG_RUNTIME_DIR/core-sc.sock or /tmp/core-sc-<user>.sock; loopback TCP on Windows)
 socket_path = ""
 
 [controls]

@@ -1,10 +1,10 @@
-//! Single-binary CLI entrypoint for `cora-sc`:
+//! Single-binary CLI entrypoint for `core-sc`:
 //! - Default (no subcommand): ensures headless daemon is running, then launches native egui GUI
-//! - `cora-sc daemon`: runs the headless daemon directly
-//! - `cora-sc gui`: connects the GUI to a running daemon
-//! - `cora-sc ctl <action>`: one-shot IPC control commands for hotkeys / scripts
-//! - `cora-sc --replay <Game.log>`: offline Star Citizen log replay & telemetry inspection
-//! - `cora-sc --bench-tts`: embedded Kyutai Pocket TTS latency/RTF/level benchmark
+//! - `core-sc daemon`: runs the headless daemon directly
+//! - `core-sc gui`: connects the GUI to a running daemon
+//! - `core-sc ctl <action>`: one-shot IPC control commands for hotkeys / scripts
+//! - `core-sc --replay <Game.log>`: offline Star Citizen log replay & telemetry inspection
+//! - `core-sc --bench-tts`: embedded Kyutai Pocket TTS latency/RTF/level benchmark
 
 mod audio;
 mod brain;
@@ -37,9 +37,9 @@ use tts::PocketEngine;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "cora-sc",
+    name = "core-sc",
     version,
-    about = "Star Citizen Live AI Co-Pilot (Daemon + native egui Cockpit + UEX Corp API 2.0 + TTS)"
+    about = "CORE-SC — Cockpit Runtime & Event-engine for Star Citizen (Daemon + native egui Cockpit + UEX Corp API 2.0 + TTS)"
 )]
 struct Cli {
     /// Override IPC socket path (Unix domain socket)
@@ -232,7 +232,7 @@ fn ensure_daemon_started(socket_path: &Path) -> Result<()> {
     }
 
     bail!(
-        "Cora-SC Daemon war nach 4 Sekunden nicht auf {} erreichbar. Starte `cora-sc daemon` direkt im Terminal zur Diagnose.",
+        "CORE-SC Daemon war nach 4 Sekunden nicht auf {} erreichbar. Starte `core-sc daemon` direkt im Terminal zur Diagnose.",
         socket_path.display()
     );
 }
@@ -276,7 +276,7 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
 
     let resp = ipc::send_one_shot(socket_path, &cmd).with_context(|| {
         format!(
-            "Keine Verbindung zum Cora-SC Daemon auf {}. Läuft `cora-sc daemon`?",
+            "Keine Verbindung zum CORE-SC Daemon auf {}. Läuft `core-sc daemon`?",
             socket_path.display()
         )
     })?;
@@ -294,7 +294,7 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
             ..
         } => {
             if list_actions_mode {
-                println!("=== Cora-SC Schiffssteuerung & Aktionen ===");
+                println!("=== CORE-SC Schiffssteuerung & Aktionen ===");
                 println!(
                     "Status:   {} | Backend: {} (Pref: {}) | Dry-Run: {} | Pilotensitz-Guard: {} | Gefahr-Sperre: {}",
                     if config.controls.enabled { "AKTIV" } else { "AUS" },
@@ -318,7 +318,7 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
                 }
                 return Ok(());
             }
-            println!("=== Cora-SC Daemon Status ===");
+            println!("=== CORE-SC Daemon Status ===");
             println!(
                 "Daemon:   PID {} (seit {}) | Clients: {} | IPC RX/TX: {}/{}",
                 debug.daemon_pid,
@@ -504,7 +504,7 @@ fn run_uex_ctl(socket_path: &Path, action: UexCtlAction) -> Result<()> {
     )
     .with_context(|| {
         format!(
-            "Keine Verbindung zum Cora-SC Daemon auf {}. Läuft `cora-sc daemon`?",
+            "Keine Verbindung zum CORE-SC Daemon auf {}. Läuft `core-sc daemon`?",
             socket_path.display()
         )
     })?;
@@ -650,7 +650,7 @@ fn run_replay(logfile: &Path) -> Result<()> {
     let reader = BufReader::new(file);
     let mut parser = GameLogParser::new();
 
-    println!("=== Cora-SC Log Replay: {} ===", logfile.display());
+    println!("=== CORE-SC Log Replay: {} ===", logfile.display());
     for line in reader.lines() {
         let line = line?;
         if let Some(ev) = parser.parse_line(&line) {
@@ -675,7 +675,7 @@ fn run_bench_tts(base_dir: &Path) -> Result<()> {
     let cfg = AppConfig::load_from_dir(base_dir)?;
     let pron = PronunciationDict::new(base_dir.join("pronunciation.toml"));
 
-    println!("=== Cora-SC Pocket TTS Benchmark ===");
+    println!("=== CORE-SC Pocket TTS Benchmark ===");
     println!(
         "Konfiguration: Modell='{}', Stimme='{}', Modus={}, Threads={}",
         cfg.tts.language,

@@ -119,7 +119,7 @@ impl LinuxUinputBackend {
                 name: [0u8; 80],
                 ff_effects_max: 0,
             };
-            let label = b"Cora-SC Virtual Cockpit Keyboard";
+            let label = b"CORE-SC Virtual Cockpit Keyboard";
             setup.name[..label.len()].copy_from_slice(label);
 
             if libc::ioctl(fd, UI_DEV_SETUP, &setup) < 0 {

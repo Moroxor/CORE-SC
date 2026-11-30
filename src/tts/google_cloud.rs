@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn monthly_usage_tracker_cap_and_persistence() {
-        let tmp = std::env::temp_dir().join(format!("cora_tts_usage_{}.json", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("core_tts_usage_{}.json", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
 
         {

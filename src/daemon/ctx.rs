@@ -3,7 +3,7 @@
 use super::hub::{ClientHub, DebugLogStore};
 use crate::audio::{MicRecorder, PersistentAudioOutput};
 use crate::brain::{
-    BrainDebugSnapshot, CoraBrain, ShipCommandCall, ToolCallOutcome, ToolCallRequest,
+    BrainDebugSnapshot, CoreBrain, ShipCommandCall, ToolCallOutcome, ToolCallRequest,
     ToolExecutionResult, ToolSpec, format_local_tool_confirmation, parse_ship_commands_args,
     summarize_ship_results,
 };
@@ -79,7 +79,7 @@ pub(super) struct DaemonCtx {
     pub(super) parser: Arc<Mutex<GameLogParser>>,
     pub(super) watcher: Mutex<Option<GameLogWatcher>>,
     pub(super) fleet: Mutex<FleetTracker>,
-    pub(super) brain: Mutex<CoraBrain>,
+    pub(super) brain: Mutex<CoreBrain>,
     pub(super) brain_debug: Mutex<BrainDebugSnapshot>,
     pub(super) pron: Mutex<PronunciationDict>,
     pub(super) controls: Mutex<ControlManager>,

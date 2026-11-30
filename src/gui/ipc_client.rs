@@ -46,7 +46,7 @@ pub(super) fn spawn_ipc_connection(
     start_daemon: bool,
 ) {
     let _ = thread::Builder::new()
-        .name(format!("cora-gui-ipc-{conn_id}"))
+        .name(format!("core-gui-ipc-{conn_id}"))
         .spawn(move || {
             if start_daemon && !is_daemon_running(&socket_path) {
                 if let Err(err) = spawn_daemon_process(&socket_path) {

@@ -1,7 +1,7 @@
 //! Google Gemini REST SSE streaming (`:streamGenerateContent?alt=sse`) with thinking-mode cache and multi-model fallback.
 
 use super::{
-    CoraBrain, CoraReply, ToolCallOutcome, ToolCallRequest, ToolSpec,
+    CoreBrain, CoreReply, ToolCallOutcome, ToolCallRequest, ToolSpec,
     extract_pilot_transcript, format_outcomes_fallback, summarize_outcomes,
 };
 use crate::config::AppConfig;
@@ -39,7 +39,7 @@ impl ThinkingMode {
     }
 }
 
-impl CoraBrain {
+impl CoreBrain {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stream_gemini<F, T>(
         &mut self,
@@ -51,14 +51,14 @@ impl CoraBrain {
         tools: Option<&ToolSpec>,
         mut on_delta: F,
         on_tool_call: &mut T,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(&str),
         T: FnMut(&ToolCallRequest) -> ToolCallOutcome,
     {
         let api_key = cfg.gemini.api_key.trim();
         if api_key.is_empty() {
-            return CoraReply {
+            return CoreReply {
                 speech: String::new(),
                 transcript: String::new(),
                 model: "none".into(),
@@ -353,7 +353,7 @@ impl CoraBrain {
                             self.debug.last_latency_ms = latency_ms;
                             self.debug.last_raw_response = raw_accum.clone();
 
-                            return CoraReply {
+                            return CoreReply {
                                 speech: raw_accum.trim().to_string(),
                                 transcript: extracted_transcript,
                                 model,
@@ -386,7 +386,7 @@ impl CoraBrain {
                 .collect::<Vec<_>>()
                 .join(" | ")
         };
-        CoraReply {
+        CoreReply {
             speech: String::new(),
             transcript: String::new(),
             model: "none".into(),

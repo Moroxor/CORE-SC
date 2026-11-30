@@ -127,13 +127,13 @@ use std::collections::BTreeMap;
     fn custom_system_prompt_supports_placeholders_and_preserves_technical_blocks() {
         let mut cfg = AppConfig::default();
         cfg.pilot.name = "Commander".into();
-        cfg.copilot.name = "Cora".into();
+        cfg.copilot.name = "ARIA".into();
         cfg.copilot.sarcasm_level = 8;
         cfg.copilot.system_prompt =
             "Du bist {bot} für {pilot} (Sarkasmus {sarcasm}/10). Bleib knallhart direkt.".into();
 
-        let prompt = CoraBrain::build_system_prompt(&cfg, true, None);
-        assert!(prompt.contains("Du bist Cora für Commander (Sarkasmus 8/10). Bleib knallhart direkt."));
+        let prompt = CoreBrain::build_system_prompt(&cfg, true, None);
+        assert!(prompt.contains("Du bist ARIA für Commander (Sarkasmus 8/10). Bleib knallhart direkt."));
         assert!(prompt.contains("TRANSCRIPT:"));
         assert!(prompt.contains("SPEECH:"));
         assert!(!prompt.contains("billigen Sci-Fi-Klischees"));

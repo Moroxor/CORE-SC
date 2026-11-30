@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoraReply {
+pub struct CoreReply {
     pub speech: String,
     pub transcript: String,
     pub model: String,
@@ -109,7 +109,7 @@ Persönlichkeit:
 - Sprich {pilot} informell mit \"Du\" an. Keine unterwürfigen Floskeln, keine billigen Sci-Fi-Klischees.
 - WICHTIGE GEDÄCHTNISREGEL: Die LIVE SCHIFFS-TELEMETRIE im aktuellen Prompt hat IMMER absoluten Vorrang vor älteren Chat-Nachrichten! Nach einem Game-Crash, Respawn, Missionsende oder Neustart sind alte Positionen, Missionen oder Salvage-Verluste aus früheren Nachrichten veraltet und dürfen NICHT mehr als aktuell behauptet werden. Steht in der Telemetrie \"Unbekannt\" oder \"keine\", dann sag das ehrlich.";
 
-pub struct CoraBrain {
+pub struct CoreBrain {
     client: reqwest::blocking::Client,
     history: Vec<HistoryItem>,
     max_history_turns: usize,
@@ -118,7 +118,7 @@ pub struct CoraBrain {
     pub debug: BrainDebugSnapshot,
 }
 
-impl CoraBrain {
+impl CoreBrain {
     pub fn new() -> Self {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -236,7 +236,7 @@ impl CoraBrain {
         user_text: &str,
         state: &ShipState,
         on_sentence: F,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(String),
     {
@@ -251,7 +251,7 @@ impl CoraBrain {
         tools: Option<&ToolSpec>,
         mut on_sentence: F,
         mut on_tool_call: T,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(String),
         T: FnMut(&ToolCallRequest) -> ToolCallOutcome,
@@ -291,7 +291,7 @@ impl CoraBrain {
         wav_bytes: &[u8],
         state: &ShipState,
         on_sentence: F,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(String),
     {
@@ -306,7 +306,7 @@ impl CoraBrain {
         tools: Option<&ToolSpec>,
         mut on_sentence: F,
         mut on_tool_call: T,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(String),
         T: FnMut(&ToolCallRequest) -> ToolCallOutcome,
@@ -323,7 +323,7 @@ impl CoraBrain {
 
         let order = provider_order(cfg);
         if order.is_empty() {
-            return CoraReply {
+            return CoreReply {
                 speech: String::new(),
                 transcript: String::new(),
                 model: "none".into(),
@@ -386,7 +386,7 @@ impl CoraBrain {
                                 }
                                 let speech = full_speech.trim().to_string();
                                 self.append_history(transcript.clone(), speech.clone());
-                                return CoraReply {
+                                return CoreReply {
                                     speech,
                                     transcript,
                                     model: chat_res.model,
@@ -440,7 +440,7 @@ impl CoraBrain {
                             }
                             let speech = full_speech.trim().to_string();
                             self.append_history(captured_transcript.clone(), speech.clone());
-                            return CoraReply {
+                            return CoreReply {
                                 speech,
                                 transcript: captured_transcript,
                                 ttft_ms: captured_stt_ms + reply.ttft_ms,
@@ -500,7 +500,7 @@ impl CoraBrain {
                             final_transcript.clone()
                         };
                         self.append_history(logged, speech.clone());
-                        return CoraReply {
+                        return CoreReply {
                             speech,
                             transcript: final_transcript,
                             ..reply
@@ -515,7 +515,7 @@ impl CoraBrain {
 
         // Preserve any Whisper transcript even on LLM error so the daemon can invoke
         // the Local Fast-Path Fallback!
-        CoraReply {
+        CoreReply {
             speech: String::new(),
             transcript: captured_transcript,
             model: "none".into(),
@@ -532,7 +532,7 @@ impl CoraBrain {
         event: &GameEvent,
         state: &ShipState,
         mut on_sentence: F,
-    ) -> Option<CoraReply>
+    ) -> Option<CoreReply>
     where
         F: FnMut(String),
     {
@@ -583,14 +583,14 @@ impl CoraBrain {
         tools: Option<&ToolSpec>,
         on_sentence: &mut F,
         on_tool_call: &mut T,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(String),
         T: FnMut(&ToolCallRequest) -> ToolCallOutcome,
     {
         let order = provider_order(cfg);
         if order.is_empty() {
-            return CoraReply {
+            return CoreReply {
                 speech: String::new(),
                 transcript: String::new(),
                 model: "none".into(),
@@ -645,7 +645,7 @@ impl CoraBrain {
                     on_sentence(tail);
                 }
                 let speech = full_speech.trim().to_string();
-                return CoraReply { speech, ..reply };
+                return CoreReply { speech, ..reply };
             }
             if let Some(err) = reply.error {
                 if has_fallback {
@@ -659,7 +659,7 @@ impl CoraBrain {
             }
         }
 
-        CoraReply {
+        CoreReply {
             speech: String::new(),
             transcript: String::new(),
             model: "none".into(),

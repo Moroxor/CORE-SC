@@ -1,7 +1,7 @@
 //! OpenAI-compatible SSE streaming (`/chat/completions`) and multipart Whisper STT (`/audio/transcriptions`).
 
 use super::{
-    CoraBrain, CoraReply, ToolCallOutcome, ToolCallRequest, ToolSpec,
+    CoreBrain, CoreReply, ToolCallOutcome, ToolCallRequest, ToolSpec,
     format_outcomes_fallback, summarize_outcomes,
 };
 use crate::config::AppConfig;
@@ -16,7 +16,7 @@ pub(super) fn build_whisper_multipart(
     model: &str,
     language: &str,
 ) -> (String, Vec<u8>) {
-    let boundary = "----CoraSCWhisperBoundary7f9a2c4e";
+    let boundary = "----CoreSCWhisperBoundary7f9a2c4e";
     let mut body = Vec::with_capacity(wav_bytes.len() + 512);
 
     let push_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
@@ -112,7 +112,7 @@ pub(super) fn accumulate_openai_tool_deltas(
     }
 }
 
-impl CoraBrain {
+impl CoreBrain {
     pub(super) fn transcribe_openai_whisper(
         &self,
         cfg: &AppConfig,
@@ -240,7 +240,7 @@ impl CoraBrain {
         tools: Option<&ToolSpec>,
         mut on_delta: F,
         on_tool_call: &mut T,
-    ) -> CoraReply
+    ) -> CoreReply
     where
         F: FnMut(&str),
         T: FnMut(&ToolCallRequest) -> ToolCallOutcome,
@@ -305,7 +305,7 @@ impl CoraBrain {
                 ) {
                     Ok(ok) => ok,
                     Err((st, e)) => {
-                        return CoraReply {
+                        return CoreReply {
                             speech: String::new(),
                             transcript: String::new(),
                             model: model.clone(),
@@ -322,7 +322,7 @@ impl CoraBrain {
                 }
             }
             Err((st, e)) => {
-                return CoraReply {
+                return CoreReply {
                     speech: String::new(),
                     transcript: String::new(),
                     model: model.clone(),
@@ -422,7 +422,7 @@ impl CoraBrain {
         let latency_ms = t0.elapsed().as_millis() as u64;
         let ttft = ttft_ms.unwrap_or(latency_ms);
         if raw_accum.trim().is_empty() {
-            return CoraReply {
+            return CoreReply {
                 speech: String::new(),
                 transcript: String::new(),
                 model,
@@ -437,7 +437,7 @@ impl CoraBrain {
         self.debug.last_latency_ms = latency_ms;
         self.debug.last_raw_response = raw_accum.clone();
 
-        CoraReply {
+        CoreReply {
             speech: raw_accum.trim().to_string(),
             transcript: String::new(),
             model,

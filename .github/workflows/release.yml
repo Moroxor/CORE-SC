@@ -76,10 +76,10 @@ jobs:
           else
             TAG="dev-${GITHUB_SHA::7}"
           fi
-          STAGE="cora-sc-${TAG}-x86_64-linux"
+          STAGE="core-sc-${TAG}-x86_64-linux"
           mkdir -p "dist/${STAGE}"
-          cp "target/x86_64-unknown-linux-gnu/release/cora-sc" "dist/${STAGE}/cora-sc"
-          chmod +x "dist/${STAGE}/cora-sc"
+          cp "target/x86_64-unknown-linux-gnu/release/core-sc" "dist/${STAGE}/core-sc"
+          chmod +x "dist/${STAGE}/core-sc"
           cp config.example.toml .env.example README.md LICENSE "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
@@ -93,18 +93,18 @@ jobs:
           } else {
             $tag = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
           }
-          $stage = "cora-sc-$tag-x86_64-windows"
+          $stage = "core-sc-$tag-x86_64-windows"
           $stageDir = Join-Path "dist" $stage
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/cora-sc.exe" (Join-Path $stageDir "cora-sc.exe")
+          Copy-Item "target/x86_64-pc-windows-msvc/release/core-sc.exe" (Join-Path $stageDir "core-sc.exe")
           Copy-Item "config.example.toml", ".env.example", "README.md", "LICENSE" $stageDir
           Compress-Archive -Path $stageDir -DestinationPath (Join-Path "dist" "$stage.zip") -Force
 
       - name: Upload build archive
         uses: actions/upload-artifact@v4
         with:
-          name: cora-sc-${{ matrix.platform }}
-          path: dist/cora-sc-*.${{ matrix.archive_ext }}
+          name: core-sc-${{ matrix.platform }}
+          path: dist/core-sc-*.${{ matrix.archive_ext }}
           if-no-files-found: error
 
   release:
@@ -124,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum cora-sc-* > SHA256SUMS
+          sha256sum core-sc-* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload SHA256SUMS artifact
@@ -142,5 +142,5 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/cora-sc-*
+            release-assets/core-sc-*
             release-assets/SHA256SUMS

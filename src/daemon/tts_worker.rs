@@ -11,7 +11,7 @@ use std::time::Duration;
 
 pub(super) fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) -> thread::JoinHandle<()> {
     thread::Builder::new()
-        .name("cora-tts".into())
+        .name("core-tts".into())
         .spawn(move || {
             let mut engine: Option<PocketEngine> = None;
             let google_client = GoogleCloudTtsClient::new();
@@ -481,5 +481,5 @@ pub(super) fn spawn_tts_worker(ctx: Arc<DaemonCtx>, rx: mpsc::Receiver<TtsJob>) 
                 }
             }
         })
-        .expect("failed to spawn cora-tts thread")
+        .expect("failed to spawn core-tts thread")
 }

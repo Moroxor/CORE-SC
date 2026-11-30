@@ -1,4 +1,4 @@
-//! IPC `ClientCommand` dispatcher for GUI and `cora-sc ctl` clients.
+//! IPC `ClientCommand` dispatcher for GUI and `core-sc ctl` clients.
 
 use super::config_patch::{apply_config_patch, update_and_save_config};
 use super::ctx::{DaemonCtx, TtsJob};

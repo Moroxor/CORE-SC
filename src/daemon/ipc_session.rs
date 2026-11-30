@@ -14,7 +14,7 @@ pub(super) fn spawn_client_session(ctx: Arc<DaemonCtx>, stream: IpcStream) {
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[cora-ipc] Client-Stream konnte nicht geklont werden: {e:#}");
+            eprintln!("[core-ipc] Client-Stream konnte nicht geklont werden: {e:#}");
             return;
         }
     };

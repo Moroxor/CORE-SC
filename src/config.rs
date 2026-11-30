@@ -488,13 +488,13 @@ pub fn default_socket_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("cora-sc.sock");
+        return PathBuf::from(xdg).join("core-sc.sock");
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    std::env::temp_dir().join(format!("cora-sc-{user}.sock"))
+    std::env::temp_dir().join(format!("core-sc-{user}.sock"))
 }
 
-/// Resolves the app data/config directory: uses CWD if `config.toml` or `.env` exists there, else exe dir or `~/.config/cora-sc`.
+/// Resolves the app data/config directory: uses CWD if `config.toml` or `.env` exists there, else exe dir or `~/.config/core-sc`.
 pub fn resolve_base_dir() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir()
         && (cwd.join("config.toml").is_file()
@@ -510,7 +510,7 @@ pub fn resolve_base_dir() -> PathBuf {
         return parent.to_path_buf();
     }
     if let Some(cfg_dir) = dirs::config_dir() {
-        let app_dir = cfg_dir.join("cora-sc");
+        let app_dir = cfg_dir.join("core-sc");
         let _ = std::fs::create_dir_all(&app_dir);
         return app_dir;
     }
@@ -559,19 +559,19 @@ impl AppConfig {
         {
             cfg.uex.api_key = key;
         }
-        if let Some(url) = env_or_dotenv("CORA_UEX_BASE_URL") {
+        if let Some(url) = env_or_dotenv("CORE_UEX_BASE_URL") {
             cfg.uex.base_url = url;
         }
-        if let Some(prov) = env_or_dotenv("CORA_LLM_PROVIDER") {
+        if let Some(prov) = env_or_dotenv("CORE_LLM_PROVIDER") {
             cfg.llm.provider = prov.to_lowercase();
         }
-        if let Some(url) = env_or_dotenv("CORA_OPENAI_BASE_URL") {
+        if let Some(url) = env_or_dotenv("CORE_OPENAI_BASE_URL") {
             cfg.openai.base_url = url;
         }
-        if let Some(model) = env_or_dotenv("CORA_OPENAI_MODEL") {
+        if let Some(model) = env_or_dotenv("CORE_OPENAI_MODEL") {
             cfg.openai.model = model;
         }
-        if let Some(stt) = env_or_dotenv("CORA_OPENAI_STT_MODEL") {
+        if let Some(stt) = env_or_dotenv("CORE_OPENAI_STT_MODEL") {
             cfg.openai.stt_model = stt;
         }
         if cfg.pilot.game_log.trim().is_empty()
@@ -579,7 +579,7 @@ impl AppConfig {
         {
             cfg.pilot.game_log = log;
         }
-        if let Some(model) = env_or_dotenv("CORA_GEMINI_MODEL")
+        if let Some(model) = env_or_dotenv("CORE_GEMINI_MODEL")
             && !cfg.gemini.models.iter().any(|m| m == &model)
         {
             cfg.gemini.models.insert(0, model);
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_dotenv_fallback() {
-        let tmp = std::env::temp_dir().join(format!("cora_cfg_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("core_cfg_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(
@@ -689,7 +689,7 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.pilot.name = "Tester".into();
-        cfg.copilot.name = "Cora".into();
+        cfg.copilot.name = "Nova".into();
         cfg.tts.voice = "anna".into();
         cfg.uex.price_cache_ttl_mins = 45;
         cfg.uex.include_illegal = true;
@@ -697,7 +697,7 @@ mod tests {
 
         let loaded = AppConfig::load_from_dir(&tmp).unwrap();
         assert_eq!(loaded.pilot.name, "Tester");
-        assert_eq!(loaded.copilot.name, "Cora");
+        assert_eq!(loaded.copilot.name, "Nova");
         assert_eq!(loaded.tts.voice, "anna");
         assert_eq!(loaded.gemini.api_key, "test-key-123");
         assert_eq!(loaded.uex.api_key, "uex-secret-token");

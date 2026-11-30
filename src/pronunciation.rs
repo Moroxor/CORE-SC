@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn normalizes_acronyms_ships_locations_and_compounds() {
-        let tmp = std::env::temp_dir().join("cora_pron_test_nonexistent.toml");
+        let tmp = std::env::temp_dir().join("core_pron_test_nonexistent.toml");
         let dict = PronunciationDict::new(tmp);
         let src = "Deine Drake Vulture hat 14 SCU RMC bei CRU-L4 wegen Salvage-Desync verloren – 42k aUEC futsch, dann CTD in 4.10.0.";
         let got = dict.normalize_for_tts(src);
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn normalizes_german_numbers_times_percents_decimals_and_ship_codes() {
-        let tmp = std::env::temp_dir().join("cora_pron_nums_nonexistent.toml");
+        let tmp = std::env::temp_dir().join("core_pron_nums_nonexistent.toml");
         let dict = PronunciationDict::new(tmp);
 
         assert_eq!(number_to_german(0), "null");
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn preserves_clean_german_loanwords_and_supports_user_override() {
-        let tmp = std::env::temp_dir().join(format!("cora_pron_override_{}.toml", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("core_pron_override_{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let mut dict = PronunciationDict::new(tmp.clone());
         let plain = dict.normalize_for_tts("Pilot im Cockpit, Server im Hangar stabil.");

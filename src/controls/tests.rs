@@ -3,7 +3,7 @@ use super::*;
 
     #[test]
     fn all_builtin_actions_parse_cleanly_and_have_no_dangerous_combos() {
-        let tmp = std::env::temp_dir().join("cora_ctrl_builtin_nonexistent.toml");
+        let tmp = std::env::temp_dir().join("core_ctrl_builtin_nonexistent.toml");
         let mgr = ControlManager::new(tmp, "dry_run");
         assert!(mgr.actions().len() >= 25);
         for a in mgr.actions() {
@@ -28,7 +28,7 @@ use super::*;
 
     #[test]
     fn safety_guards_block_and_log_dangerous_and_pilot_seat() {
-        let tmp = std::env::temp_dir().join(format!("cora_ctrl_safety_{}.toml", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("core_ctrl_safety_{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let mut mgr = ControlManager::new(tmp.clone(), "dry_run");
 
@@ -78,7 +78,7 @@ use super::*;
 
     #[test]
     fn local_fallback_matches_single_multi_repeat_and_blocks_dangerous() {
-        let tmp = std::env::temp_dir().join("cora_ctrl_fb_nonexistent.toml");
+        let tmp = std::env::temp_dir().join("core_ctrl_fb_nonexistent.toml");
         let mgr = ControlManager::new(tmp, "dry_run");
 
         // Single command
@@ -117,7 +117,7 @@ use super::*;
 
     #[test]
     fn controls_toml_override_and_reset_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("cora_ctrl_rt_{}.toml", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("core_ctrl_rt_{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         {
             let mut mgr = ControlManager::new(tmp.clone(), "dry_run");
