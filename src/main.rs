@@ -39,7 +39,7 @@ use tts::PocketEngine;
 #[command(
     name = "cora-sc",
     version,
-    about = "Read-only Star Citizen AI Co-Pilot (Daemon + native egui Cockpit + embedded Pocket TTS)"
+    about = "Star Citizen Live AI Co-Pilot (Daemon + native egui Cockpit + UEX Corp API 2.0 + TTS)"
 )]
 struct Cli {
     /// Override IPC socket path (Unix domain socket)
@@ -79,9 +79,9 @@ enum CtlAction {
     PttToggle,
     /// Start Push-to-Talk microphone recording
     PttStart,
-    /// Stop Push-to-Talk microphone recording and send audio to Gemini
+    /// Stop Push-to-Talk microphone recording and send audio to the active LLM backend
     PttStop,
-    /// Speak arbitrary text via the daemon's embedded Pocket TTS
+    /// Speak arbitrary text via the daemon's active TTS backend
     Say {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,

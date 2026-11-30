@@ -1,12 +1,43 @@
-/target
+# Rust build & local release staging
+/target/
+/dist/
+SHA256SUMS
+
+# Personal configuration, API keys & local secrets (NEVER commit!)
 /.env
+.env.*
+!.env.example
 /config.toml
+/config.local.toml
+
+# Local runtime state & caches
 /fleet.json
 /pronunciation.toml
 /controls.toml
 /tts_usage.json
 /uex_cache/
+*.sock
+Game.log
+*.log
+
+# Local audio dumps & downloaded model weights
+*.wav
+*.mp3
+*.ogg
+*.pcm
+*.safetensors
+*.onnx
+
+# Legacy Python prototype artifacts
 /.venv/
 __pycache__/
 *.pyc
+
+# OS & editor clutter
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

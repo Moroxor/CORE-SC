@@ -2,7 +2,7 @@
 name = "cora-sc"
 version = "0.2.0-beta"
 edition = "2024"
-description = "Star Citizen Live AI Co-Pilot (Daemon + 0-FPS-Idle egui GUI + Wayland uinput Ship Controls + Google Cloud / Pocket TTS)"
+description = "Star Citizen Live AI Co-Pilot (Daemon + 0-FPS-Idle egui GUI + UEX Corp API 2.0 + Wayland uinput Ship Controls + Google Cloud / Pocket TTS)"
 license = "MIT"
 repository = "https://github.com/Moroxor/cora-sc"
 

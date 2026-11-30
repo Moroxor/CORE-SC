@@ -3,11 +3,15 @@
 
 [pilot]
 name = "Commander"
-# Leave empty for automatic detection (standard Windows path & Linux Wine/LUG-Helper):
+# Leave empty for automatic detection (standard Windows path & Linux Wine/Lutris/LUG-Helper).
+# Examples:
+#   Windows: 'C:\Program Files\Roberts Space Industries\StarCitizen\LIVE\Game.log'
+#   Linux:   "~/Games/star-citizen/drive_c/Program Files/Roberts Space Industries/StarCitizen/LIVE/Game.log"
 game_log = ""
 
 [copilot]
 name = "ARIA"
+# Preferred reply language (e.g. "de", "en")
 language = "de"
 # Humor / sarcasm level from 1 (dry/formal) to 10 (sharp)
 sarcasm_level = 5
@@ -55,7 +59,7 @@ enabled = true
 backend = "auto"
 # Google Cloud Text-to-Speech API key (leave empty to load GOOGLE_CLOUD_TTS_API_KEY from .env):
 google_api_key = ""
-# Default voice: de-DE-Chirp3-HD-Leda (alternatives: Kore, Aoede, Zephyr, Neural2-G, Wavenet-G, ...)
+# Default voice: de-DE-Chirp3-HD-Leda (English example: en-US-Chirp3-HD-Leda; others: Kore, Aoede, Zephyr, Neural2-G, Wavenet-G)
 google_voice = "de-DE-Chirp3-HD-Leda"
 google_speaking_rate = 1.0
 # Monthly safety cap in characters (Free tier: 1,000,000 for Chirp 3 HD / Neural2; 0 = unlimited):

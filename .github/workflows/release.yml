@@ -80,7 +80,7 @@ jobs:
           mkdir -p "dist/${STAGE}"
           cp "target/x86_64-unknown-linux-gnu/release/cora-sc" "dist/${STAGE}/cora-sc"
           chmod +x "dist/${STAGE}/cora-sc"
-          cp config.example.toml .env.example README.md "dist/${STAGE}/"
+          cp config.example.toml .env.example README.md LICENSE "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
       - name: Package Windows archive
@@ -97,7 +97,7 @@ jobs:
           $stageDir = Join-Path "dist" $stage
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/cora-sc.exe" (Join-Path $stageDir "cora-sc.exe")
-          Copy-Item "config.example.toml", ".env.example", "README.md" $stageDir
+          Copy-Item "config.example.toml", ".env.example", "README.md", "LICENSE" $stageDir
           Compress-Archive -Path $stageDir -DestinationPath (Join-Path "dist" "$stage.zip") -Force
 
       - name: Upload build archive
