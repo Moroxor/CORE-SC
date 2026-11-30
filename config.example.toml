@@ -87,3 +87,23 @@ require_pilot_seat = false
 block_dangerous = true
 # Delay (ms) when clicking "Test" in the Controls tab so you have time to focus Star Citizen
 test_delay_ms = 2000
+
+[uex]
+# Enable UEX Corp API 2.0 market data, trade routes, refinery yields & ship/item prices (read-only)
+enabled = true
+# UEX API 2.0 Base URL (official mirror: https://api.uexcorp.uk/2.0)
+base_url = "https://api.uexcorp.space/2.0"
+# Optional UEX Bearer Token (leave empty to use public GET access or load UEX_API_KEY from .env):
+api_key = ""
+# Local cache TTL for live market & price datasets in minutes (default: 30 min; disk-persisted in uex_cache/)
+price_cache_ttl_mins = 30
+# Local cache TTL for static catalogues (commodities, terminals, vehicles, refinery methods) in hours
+catalog_cache_ttl_hours = 24
+# Optional default star system filter ("" = all systems, or e.g. "Stanton", "Pyro", "Nyx")
+default_star_system = ""
+# Include illegal commodities / drugs in route search by default
+include_illegal = false
+# Avoid planetary ground outposts by default (prefer cities & space stations with hangars)
+avoid_outposts = false
+# Optional default trading budget in aUEC (0 = unlimited)
+default_budget_auec = 0

@@ -18,6 +18,7 @@ mod ipc;
 mod log_parser;
 mod pronunciation;
 mod tts;
+mod uex;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -111,8 +112,74 @@ enum CtlAction {
         #[arg(value_parser = ["on", "off", "dry-run", "live"])]
         mode: String,
     },
+    /// Query or manage UEX Corp market data, trade routes & local 30-min cache
+    Uex {
+        #[command(subcommand)]
+        action: UexCtlAction,
+    },
     /// Cleanly shut down the running daemon
     Shutdown,
+}
+
+#[derive(Subcommand, Debug)]
+enum UexCtlAction {
+    /// Show UEX cache status and entry counts
+    Status,
+    /// Force-refresh core UEX datasets from API 2.0
+    Refresh,
+    /// Clear local UEX disk & memory cache
+    ClearCache,
+    /// Look up prices (commodity, raw ore, ship, item, refinery, or fuel)
+    Price {
+        /// Search term (e.g. "RMC", "Gold", "Quantanium", "Corsair", "XL-1")
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// Category: commodity | raw | ship/vehicle_buy | vehicle_rent | vehicle_info | item | refinery | fuel
+        #[arg(long, default_value = "commodity")]
+        category: String,
+        /// Optional star system filter (e.g. Stanton, Pyro, Nyx)
+        #[arg(long)]
+        system: Option<String>,
+        /// Sort mode for commodities: best_sell | best_buy | all
+        #[arg(long, default_value = "best_sell")]
+        mode: String,
+        /// Max number of rows to display
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Find top profitable trade routes (defaults to active ship from Game.log)
+    Routes {
+        /// Optional ship name override (e.g. "Drake Ironclad Assault")
+        #[arg(long)]
+        ship: Option<String>,
+        /// Optional SCU cargo capacity override
+        #[arg(long)]
+        scu: Option<f64>,
+        /// Optional budget cap in aUEC
+        #[arg(long)]
+        budget: Option<u64>,
+        /// Optional origin location/terminal filter
+        #[arg(long)]
+        from: Option<String>,
+        /// Optional destination location/terminal filter
+        #[arg(long)]
+        to: Option<String>,
+        /// Optional star system filter
+        #[arg(long)]
+        system: Option<String>,
+        /// Optional commodity filter
+        #[arg(long)]
+        commodity: Option<String>,
+        /// Include illegal commodities / drugs
+        #[arg(long)]
+        illegal: bool,
+        /// Avoid ground outposts (cities & stations only)
+        #[arg(long)]
+        no_outposts: bool,
+        /// Max number of routes to display
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -171,6 +238,9 @@ fn ensure_daemon_started(socket_path: &Path) -> Result<()> {
 }
 
 fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
+    if let CtlAction::Uex { action: uex_act } = action {
+        return run_uex_ctl(socket_path, uex_act);
+    }
     let list_actions_mode = matches!(action, CtlAction::Actions);
     let cmd = match action {
         CtlAction::Status | CtlAction::Actions => ClientCommand::RequestSnapshot,
@@ -200,6 +270,7 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
             "dry-run" => ClientCommand::SetControlsDryRun { enabled: true },
             _ => ClientCommand::SetControlsDryRun { enabled: false },
         },
+        CtlAction::Uex { .. } => unreachable!(),
         CtlAction::Shutdown => ClientCommand::ShutdownDaemon,
     };
 
@@ -217,6 +288,7 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
             config,
             tts,
             controls,
+            uex,
             debug,
             mic_recording,
             ..
@@ -294,6 +366,18 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
                 controls.actions.len()
             );
             println!(
+                "UEX Corp: {} | Auth: {} | Cache-TTL: {} min / {} h | Sync: {} ({} Waren, {} Terminals, {} Schiffe, {} Preise)",
+                if uex.enabled { "aktiv" } else { "aus" },
+                if uex.has_api_key { "Bearer-Token" } else { "Public GET" },
+                uex.price_cache_ttl_mins,
+                uex.catalog_cache_ttl_hours,
+                uex.last_price_sync,
+                uex.commodities_count,
+                uex.terminals_count,
+                uex.vehicles_count,
+                uex.commodity_prices_count,
+            );
+            println!(
                 "TTS:      {} [{}] (Backend: {} · Cloud: {} [{}/{} Zeichen] · Lokal: {} · {} · {} · {}T · {:.0}%) — {}",
                 if tts.enabled { "aktiv" } else { "aus" },
                 tts.state,
@@ -355,6 +439,208 @@ fn run_ctl(socket_path: &Path, action: CtlAction) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn run_uex_ctl(socket_path: &Path, action: UexCtlAction) -> Result<()> {
+    let (cmd, timeout_secs, wait_result) = match action {
+        UexCtlAction::Status => (ClientCommand::RequestSnapshot, 5, false),
+        UexCtlAction::Refresh => (ClientCommand::UexRefresh { force: true }, 90, false),
+        UexCtlAction::ClearCache => (ClientCommand::UexClearCache, 5, false),
+        UexCtlAction::Price {
+            query,
+            category,
+            system,
+            mode,
+            limit,
+        } => (
+            ClientCommand::UexSearchPrices {
+                category,
+                query: query.join(" "),
+                star_system: system,
+                location: None,
+                mode,
+                include_illegal: true,
+                limit,
+            },
+            60,
+            true,
+        ),
+        UexCtlAction::Routes {
+            ship,
+            scu,
+            budget,
+            from,
+            to,
+            system,
+            commodity,
+            illegal,
+            no_outposts,
+            limit,
+        } => (
+            ClientCommand::UexFindRoutes {
+                ship_name: ship,
+                cargo_scu: scu,
+                budget_auec: budget,
+                origin: from,
+                destination: to,
+                star_system: system,
+                commodity,
+                include_illegal: illegal.then_some(true),
+                avoid_outposts: no_outposts.then_some(true),
+                sort_by: "profit".into(),
+                limit,
+            },
+            60,
+            true,
+        ),
+    };
+
+    let resp = ipc::send_one_shot_with_timeout(
+        socket_path,
+        &cmd,
+        Duration::from_secs(timeout_secs),
+        wait_result,
+    )
+    .with_context(|| {
+        format!(
+            "Keine Verbindung zum Cora-SC Daemon auf {}. Läuft `cora-sc daemon`?",
+            socket_path.display()
+        )
+    })?;
+
+    match resp {
+        DaemonEvent::FullSnapshot { uex, .. } => {
+            println!("=== UEX Corp API 2.0 Status ===");
+            println!(
+                "Aktiv:       {} ({})",
+                if uex.enabled { "ja" } else { "nein" },
+                uex.base_url
+            );
+            println!(
+                "Auth:        {}",
+                if uex.has_api_key {
+                    "Bearer-Token gesetzt"
+                } else {
+                    "Public GET (kein Key)"
+                }
+            );
+            println!(
+                "Cache-TTL:   {} min (Preise) / {} h (Kataloge)",
+                uex.price_cache_ttl_mins, uex.catalog_cache_ttl_hours
+            );
+            println!(
+                "Letzter Sync:{} {}",
+                uex.last_price_sync,
+                uex.price_cache_age_mins
+                    .map(|m| format!("(vor {m} min)"))
+                    .unwrap_or_default()
+            );
+            println!(
+                "Bestand:     {} Waren · {} Terminals · {} Schiffe · {} Preise · {} Raw · {} Items · {} Raffinerien · {} Fuel",
+                uex.commodities_count,
+                uex.terminals_count,
+                uex.vehicles_count,
+                uex.commodity_prices_count,
+                uex.raw_prices_count,
+                uex.item_prices_count,
+                uex.refinery_yields_count,
+                uex.fuel_prices_count
+            );
+            if let Some(err) = uex.last_error {
+                println!("Fehler:      {err}");
+            }
+        }
+        DaemonEvent::UexQueryResult { result } => {
+            println!("=== {} ({}) ===", result.title, result.timestamp);
+            println!("{}", result.summary);
+            for w in &result.warnings {
+                println!("WARN: {w}");
+            }
+            println!();
+            match result.payload {
+                uex::UexQueryPayload::Routes { rows, .. } => {
+                    for (i, r) in rows.iter().enumerate() {
+                        println!(
+                            "  {:>2}. {:<24} {} → {} | Kauf {:.0} / Verkauf {:.0} | {:.0} SCU | Profit {:.0} aUEC ({:.1}% ROI)",
+                            i + 1,
+                            r.commodity,
+                            r.origin_terminal,
+                            r.destination_terminal,
+                            r.buy_price,
+                            r.sell_price,
+                            r.haul_scu,
+                            r.total_profit,
+                            r.roi_pct
+                        );
+                    }
+                }
+                uex::UexQueryPayload::CommodityPrices { rows, .. } => {
+                    for r in rows {
+                        println!(
+                            "  {:<24} {:<30} Kauf: {:>8.0} | Verkauf: {:>8.0} | Stock/Demand: {:.0}/{:.0} SCU ({})",
+                            r.commodity,
+                            r.terminal,
+                            r.price_buy,
+                            r.price_sell,
+                            r.stock_scu,
+                            r.demand_scu,
+                            r.star_system
+                        );
+                    }
+                }
+                uex::UexQueryPayload::VehiclePrices { rows, .. } => {
+                    for r in rows {
+                        println!(
+                            "  {:<28} {:>5.0} SCU | {:>10.0} aUEC | {} ({})",
+                            r.vehicle, r.scu, r.price_auec, r.terminal, r.location
+                        );
+                    }
+                }
+                uex::UexQueryPayload::ItemPrices { rows, .. } => {
+                    for r in rows {
+                        println!(
+                            "  {:<32} Kauf: {:>9.0} aUEC | {} ({})",
+                            r.item, r.price_buy, r.terminal, r.location
+                        );
+                    }
+                }
+                uex::UexQueryPayload::Refinery { yields, methods, .. } => {
+                    for r in yields {
+                        println!(
+                            "  {:<18} {:+5.1}% | {} ({})",
+                            r.commodity, r.bonus_pct, r.station, r.star_system
+                        );
+                    }
+                    if !methods.is_empty() {
+                        println!("\nMethoden (Yield/Cost/Speed):");
+                        for m in methods {
+                            println!(
+                                "  {:<22} {}/3 · {}/3 · {}/3",
+                                m.name, m.yield_rating, m.cost_rating, m.speed_rating
+                            );
+                        }
+                    }
+                }
+                uex::UexQueryPayload::FuelPrices { rows, .. } => {
+                    for r in rows {
+                        println!(
+                            "  {:<18} {:>8.1} aUEC | {} ({})",
+                            r.fuel_type, r.price_buy, r.terminal, r.location
+                        );
+                    }
+                }
+            }
+        }
+        DaemonEvent::CommandAck { ok, message } => {
+            if ok {
+                println!("OK: {message}");
+            } else {
+                bail!("FEHLER: {message}");
+            }
+        }
+        other => println!("Antwort: {other:?}"),
+    }
     Ok(())
 }
 

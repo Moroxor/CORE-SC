@@ -104,6 +104,13 @@ fn build_builtin_rules() -> Vec<PronRule> {
     ci_word(&mut out, "Ruin Station", "Ruin Stähschen", "Orte");
     ci_word(&mut out, "Security Post Kareah", "Sekjuriti Post Karia", "Orte");
     ci_word(&mut out, "Shallow Fields", "Schällou Fiehlds", "Orte");
+    ci_word(&mut out, "Quantanium", "Kwantanium", "Handel");
+    ci_word(&mut out, "Laranite", "Laranait", "Handel");
+    ci_word(&mut out, "Bexalite", "Bexalait", "Handel");
+    ci_word(&mut out, "Taranite", "Taranait", "Handel");
+    ci_word(&mut out, "Agricium", "Agrizium", "Handel");
+    ci_word(&mut out, "WiDoW", "Widdoh", "Handel");
+    ci_word(&mut out, "Altruciatoxin", "Altruziatoxin", "Handel");
     ci_word(&mut out, "890 Jump", "Achthundertneunzig Dschamp", "Schiffe");
 
     // 3. Acronyms (case-sensitive where short acronyms could collide with German words!)
@@ -111,6 +118,13 @@ fn build_builtin_rules() -> Vec<PronRule> {
     cs_word(&mut out, "aUEC", "A-Uh-Eh-Zeh", "Abkürzungen");
     cs_word(&mut out, "UEC", "Uh-Eh-Zeh", "Abkürzungen");
     cs_word(&mut out, "RMC", "Er-Em-Zeh", "Abkürzungen");
+    cs_word(&mut out, "CMAT", "Zeh-Matt", "Abkürzungen");
+    cs_word(&mut out, "UEX", "Uh-Eh-Iks", "Abkürzungen");
+    cs_word(&mut out, "TDD", "Teh-Deh-Deh", "Abkürzungen");
+    cs_word(&mut out, "CBD", "Zeh-Beh-Deh", "Abkürzungen");
+    cs_word(&mut out, "NQA", "En-Kuh-Ah", "Abkürzungen");
+    cs_word(&mut out, "ROI", "Är-Oh-Ih", "Abkürzungen");
+    cs_word(&mut out, "HDMS", "Ha-Deh-Em-Es", "Orte");
     cs_word(&mut out, "ASOP", "A-Sop", "Abkürzungen");
     cs_word(&mut out, "CIG", "Zeh-Ih-Geh", "Abkürzungen");
     cs_word(&mut out, "CTD", "Zeh-Teh-Deh", "Abkürzungen");

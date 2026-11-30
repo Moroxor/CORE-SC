@@ -5,6 +5,7 @@
 /pronunciation.toml
 /controls.toml
 /tts_usage.json
+/uex_cache/
 /.venv/
 __pycache__/
 *.pyc

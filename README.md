@@ -16,8 +16,12 @@ A fast, native AI shipboard computer for **Star Citizen 4.x** (Linux & Windows) 
 - **Dual-Backend Speech Synthesis (Google Cloud Chirp 3: HD + Embedded Kyutai Pocket TTS v4.0.1):**
   - **Google Cloud Text-to-Speech (`Chirp 3: HD`, `Neural2`, `WaveNet`):** Default voice `de-DE-Chirp3-HD-Leda` + 24 additional voices with expressive conversational intonation, **0% CPU load**, **0 MB VRAM**, 1M free characters/month (4M for WaveNet), a built-in **monthly safety cap (`tts_usage.json`, default 900,000 chars)** to prevent unexpected billing, and seamless automatic fallback to local Pocket TTS. When Cloud TTS is active at startup, Pocket TTS is loaded lazily only if needed (~120 MB total RAM for GUI + Daemon!).
   - **Embedded Kyutai Pocket TTS v4.0.1 Engine (`xn-ptts`, 100% Local & Offline):** Pure Rust on CPU with **AVX2 INT8 quantization or FP32** (`x86-64-v3`, **0 MB VRAM**), native German (`german_24l` default + 12 additional languages), ~100–200 ms TTFA via lock-free ringbuffer streaming (`cpal`), optional cockpit radio chirp (`radio_beep`).
+- **UEX Corp API 2.0 Market, Trade Route & Refinery Integration (`uex_cache/`):**
+  - **Full Read-Only Coverage:** Live prices & terminals for **commodities & salvage** (`RMC`, `CMAT`, legal & illegal), **raw mining ores**, **in-game ship purchases/rentals & SCU specs**, **items/components/weapons**, **refinery yield bonuses & methods**, and **quantum/hydrogen fuel**.
+  - **Native Multi-Tool Calling (OpenAI/Groq + Gemini):** Ask Cora by voice or chat (*"Where can I sell RMC for the highest price?"*, *"Find the best trade route for my current ship with 500k budget"*, *"Best refinery for Quantanium?"*) — Cora automatically pulls your active ship's SCU capacity from `Game.log` telemetry, speaks a clean headset-friendly summary, and **simultaneously syncs the full interactive table into the `Handel / UEX` GUI tab**.
+  - **Zero-Key Public Access + Persistent 30-Minute Cache:** Works out of the box without an API key (optional `UEX_API_KEY` Bearer token supported in `.env` or Settings). Persists market data (default 30 min TTL) and static catalogues (24 h TTL) in `uex_cache/` with automatic stale-cache fallback on rate limits or UEX downtime.
 - **Single-Binary Rust (`cora-sc`) + 0-FPS-Idle GUI over Unix Socket:**
-  - Clean split between headless background daemon (`cora-sc daemon`) and lightweight native GUI client (`cora-sc gui`) with **7 tabs** (**Cockpit, Controls, Fleet, Events, Pronunciation, Settings, Debug**) communicating over NDJSON on `$XDG_RUNTIME_DIR/cora-sc.sock` (Windows: automatic loopback TCP fallback on `127.0.0.1:47831`).
+  - Clean split between headless background daemon (`cora-sc daemon`) and lightweight native GUI client (`cora-sc gui`) with **7 main tabs** (**Cockpit, Handel / UEX, Steuerung, Flotte, Events, Aussprache, Debug**) plus a **dedicated categorized `⚙ Einstellungen` menu** (6 topic tabs: *Pilot & Log, Co-Pilot, KI-Backend, Sprachausgabe, Schiffssteuerung, UEX Corp*) communicating over NDJSON on `$XDG_RUNTIME_DIR/cora-sc.sock` (Windows: automatic loopback TCP fallback on `127.0.0.1:47831`).
   - **Reactive 0-FPS-Idle Rendering:** Consumes **0% GPU** while idle and only repaints when the daemon pushes a real event or you interact with the window.
 - **Multi-Provider LLM Backend with SSE Streaming, Failover & Custom Persona:**
   - Supports **OpenAI-compatible APIs** (**Groq**, **Ollama**, **OpenRouter**, **Cerebras**, **OpenAI**) including pure-Rust multipart **Whisper STT** (`/audio/transcriptions`) **and** the **Google Gemini REST API** (native multimodal audio + 4-model fallback) with automatic cross-provider failover.
@@ -45,7 +49,8 @@ Star Citizen Game.log (Read-Only)
 │  ├─ Live Game.log Parser (SC 4.10) + Memory Hygiene         │
 │  ├─ Fleet Store (fleet.json)                                │
 │  ├─ Multi-Provider Brain (Groq/OpenAI/Ollama + Gemini)      │
-│  │    └─ Native SSE Tool-Calling + Offline Fast-Path        │
+│  │    └─ Native SSE Multi-Tool Calling + Offline Fast-Path  │
+│  ├─ UEX Corp API 2.0 Client + 30-Min Cache + Trade Engine   │
 │  ├─ Ship Controls (controls.toml → /dev/uinput | ydotool    │
 │  │    | Dry-Run + Safety Guards & Audit Log)                │
 │  ├─ Pronunciation Dictionary + Number-to-Word Normalizer    │
@@ -96,6 +101,8 @@ GEMINI_API_KEY=AIza_your-key-here
 # GROQ_API_KEY=gsk_your-key-here
 # Optional (Google Cloud Chirp 3: HD TTS — 1M free chars/month):
 # GOOGLE_CLOUD_TTS_API_KEY=AIza_your-cloud-tts-key-here
+# Optional (UEX Corp API 2.0 Bearer Token — public read endpoints also work without key):
+# UEX_API_KEY=your-uex-bearer-token
 ```
 
 With the default `provider = "auto"`, Cora-SC prefers OpenAI/Groq when configured and falls back to Gemini automatically — or pick **Groq**, local **Ollama**, or **OpenAI** via 1-click presets in the **Settings** tab, where you can also customize the **System Prompt**, **Response Length**, **TTS backend**, and **Ship Controls**.
@@ -127,6 +134,9 @@ With the default `provider = "auto"`, Cora-SC prefers OpenAI/Groq when configure
 | `cora-sc ctl actions` | Lists all available ship control actions, keybinds, and input backend status. |
 | `cora-sc ctl action <id> [--repeat N] [--delay-ms MS]` | Triggers a ship action or macro directly via the daemon (e.g. `landing_gear`). |
 | `cora-sc ctl controls <on\|off\|dry-run\|live>` | Switches ship input controls or Dry-Run mode on/off from the CLI. |
+| `cora-sc ctl uex status\|refresh\|clear-cache` | Inspects, force-refreshes, or clears the local UEX Corp 30-minute market cache. |
+| `cora-sc ctl uex price <query> [--category ...] [--system ...]` | Queries live UEX prices (commodities, raw ores, ships, items, refineries, fuel). |
+| `cora-sc ctl uex routes [--ship ...] [--scu N] [--budget N] [--from ...]` | Finds top profitable trade routes (defaults to active ship from `Game.log`). |
 | `cora-sc ctl salvage-alerts <on\|off>` | Enables or mutes proactive Salvage-Desync voice alerts. |
 | `cora-sc ctl reset-salvage` | Manually resets the Salvage anti-cheat loss counter. |
 | `cora-sc ctl shutdown` | Cleanly shuts down the daemon (destroying any uinput device and removing the socket). |
@@ -240,11 +250,12 @@ The resulting single binary is located at `target/release/cora-sc` (or `target\r
 All personal configs, keys, and local state files stay strictly local and are excluded via `.gitignore`:
 
 - `config.toml` — Pilot name, `game_log` path, persona (`system_prompt`, `custom_instructions`, `sarcasm_level`, `response_length`, `salvage_alerts_enabled`), LLM provider, TTS backend & monthly cap, `[controls]` settings, and IPC socket path.
-- `.env` — API keys (`GEMINI_API_KEY`, `GROQ_API_KEY` / `OPENAI_API_KEY`, `GOOGLE_CLOUD_TTS_API_KEY`) and optional environment overrides (`SC_GAME_LOG`, `CORA_LLM_PROVIDER`, `CORA_OPENAI_*`, `CORA_GEMINI_MODEL`).
+- `.env` — API keys (`GEMINI_API_KEY`, `GROQ_API_KEY` / `OPENAI_API_KEY`, `GOOGLE_CLOUD_TTS_API_KEY`, optional `UEX_API_KEY`) and optional environment overrides (`SC_GAME_LOG`, `CORA_LLM_PROVIDER`, `CORA_OPENAI_*`, `CORA_GEMINI_MODEL`, `CORA_UEX_BASE_URL`).
 - `controls.toml` — Custom ship actions, macros, and overridden default keybinds.
 - `pronunciation.toml` — Custom pronunciation rules.
 - `fleet.json` — Discovered and manually added fleet data.
 - `tts_usage.json` — Local monthly character counter for Google Cloud TTS.
+- `uex_cache/` — Local persistent JSON cache for UEX Corp API 2.0 datasets (30 min prices / 24 h catalogues).
 
 ---
 

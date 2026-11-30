@@ -8,6 +8,7 @@ use crate::fleet::FleetSnapshot;
 use crate::log_parser::{GameEvent, ShipState};
 use crate::pronunciation::PronRule;
 use crate::tts::TtsSynthMetrics;
+use crate::uex::{UexQueryResult, UexStatusSnapshot};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -109,6 +110,35 @@ pub struct ConfigPatch {
     pub controls_require_pilot_seat: bool,
     pub controls_block_dangerous: bool,
     pub controls_test_delay_ms: u64,
+    #[serde(default = "default_true_ipc")]
+    pub uex_enabled: bool,
+    #[serde(default)]
+    pub uex_base_url: String,
+    /// Only overwrites stored UEX Bearer token when `Some(non_empty)`.
+    #[serde(default)]
+    pub new_uex_api_key: Option<String>,
+    #[serde(default = "default_uex_price_ttl")]
+    pub uex_price_cache_ttl_mins: u64,
+    #[serde(default = "default_uex_catalog_ttl")]
+    pub uex_catalog_cache_ttl_hours: u64,
+    #[serde(default)]
+    pub uex_default_star_system: String,
+    #[serde(default)]
+    pub uex_include_illegal: bool,
+    #[serde(default)]
+    pub uex_avoid_outposts: bool,
+    #[serde(default)]
+    pub uex_default_budget_auec: u64,
+}
+
+fn default_true_ipc() -> bool {
+    true
+}
+fn default_uex_price_ttl() -> u64 {
+    30
+}
+fn default_uex_catalog_ttl() -> u64 {
+    24
 }
 
 /// Commands sent from a client (GUI or `cora-sc ctl`) to the daemon.
@@ -218,6 +248,52 @@ pub enum ClientCommand {
         action_id: String,
     },
     ControlClearAudit,
+    SetUexEnabled {
+        enabled: bool,
+    },
+    UexRefresh {
+        #[serde(default)]
+        force: bool,
+    },
+    UexClearCache,
+    UexFindRoutes {
+        #[serde(default)]
+        ship_name: Option<String>,
+        #[serde(default)]
+        cargo_scu: Option<f64>,
+        #[serde(default)]
+        budget_auec: Option<u64>,
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        destination: Option<String>,
+        #[serde(default)]
+        star_system: Option<String>,
+        #[serde(default)]
+        commodity: Option<String>,
+        #[serde(default)]
+        include_illegal: Option<bool>,
+        #[serde(default)]
+        avoid_outposts: Option<bool>,
+        #[serde(default)]
+        sort_by: String,
+        #[serde(default)]
+        limit: usize,
+    },
+    UexSearchPrices {
+        category: String,
+        query: String,
+        #[serde(default)]
+        star_system: Option<String>,
+        #[serde(default)]
+        location: Option<String>,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        include_illegal: bool,
+        #[serde(default)]
+        limit: usize,
+    },
     InjectLogLine {
         line: String,
     },
@@ -242,6 +318,10 @@ pub enum DaemonEvent {
         user_pron_rules: Vec<PronRule>,
         builtin_pron_rules: Vec<PronRule>,
         controls: ControlsSnapshot,
+        #[serde(default)]
+        uex: UexStatusSnapshot,
+        #[serde(default)]
+        last_uex_result: Option<UexQueryResult>,
         debug: DebugSnapshot,
         debug_logs: Vec<DebugLogEntry>,
         mic_recording: bool,
@@ -282,6 +362,12 @@ pub enum DaemonEvent {
     },
     ControlAuditAdded {
         entry: ControlAuditEntry,
+    },
+    UexStatusUpdated {
+        uex: UexStatusSnapshot,
+    },
+    UexQueryResult {
+        result: UexQueryResult,
     },
     DebugLogAdded {
         entry: DebugLogEntry,
@@ -458,8 +544,18 @@ mod tcp_transport {
 
 /// Sends a single command and waits for either a `FullSnapshot` or `CommandAck` (used by `cora-sc ctl`).
 pub fn send_one_shot(socket_path: &Path, cmd: &ClientCommand) -> Result<DaemonEvent> {
+    send_one_shot_with_timeout(socket_path, cmd, Duration::from_secs(5), false)
+}
+
+/// Sends a one-shot command with a custom timeout and optionally waits for a `UexQueryResult` event.
+pub fn send_one_shot_with_timeout(
+    socket_path: &Path,
+    cmd: &ClientCommand,
+    timeout: Duration,
+    wait_for_uex_result: bool,
+) -> Result<DaemonEvent> {
     let mut stream = IpcStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
     let reader_stream = stream.try_clone()?;
     let mut reader = reader_stream.into_line_reader();
 
@@ -475,16 +571,34 @@ pub fn send_one_shot(socket_path: &Path, cmd: &ClientCommand) -> Result<DaemonEv
     }
 
     stream.write_json_line(cmd)?;
-    for _ in 0..16 {
+    let deadline = std::time::Instant::now() + timeout;
+    // Daemon broadcasts DebugLog lines on every tracing event; keep draining until the actual
+    // CommandAck / UexQueryResult arrives or the deadline expires.
+    for _ in 0..4096 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(50))));
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
             break;
         }
-        if let Ok(ev) = serde_json::from_str::<DaemonEvent>(line.trim())
-            && matches!(ev, DaemonEvent::CommandAck { .. } | DaemonEvent::DaemonShuttingDown)
-        {
-            return Ok(ev);
+        if let Ok(ev) = serde_json::from_str::<DaemonEvent>(line.trim()) {
+            if wait_for_uex_result {
+                match ev {
+                    DaemonEvent::UexQueryResult { .. }
+                    | DaemonEvent::DaemonShuttingDown => return Ok(ev),
+                    DaemonEvent::CommandAck { ok: false, .. } => return Ok(ev),
+                    _ => continue,
+                }
+            }
+            if matches!(
+                ev,
+                DaemonEvent::CommandAck { .. } | DaemonEvent::DaemonShuttingDown
+            ) {
+                return Ok(ev);
+            }
         }
     }
     Ok(DaemonEvent::CommandAck {

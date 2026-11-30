@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub ipc: IpcConfig,
     #[serde(default)]
     pub controls: ControlsConfig,
+    #[serde(default)]
+    pub uex: UexConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +139,34 @@ pub struct ControlsConfig {
     pub test_delay_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UexConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_uex_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    /// TTL for market/price datasets in minutes (default: 30 min).
+    #[serde(default = "default_uex_price_ttl_mins")]
+    pub price_cache_ttl_mins: u64,
+    /// TTL for static catalogues (commodities, terminals, vehicles, refinery methods) in hours (default: 24 h).
+    #[serde(default = "default_uex_catalog_ttl_hours")]
+    pub catalog_cache_ttl_hours: u64,
+    /// Optional default star system filter ("" = all systems, e.g. "Stanton", "Pyro", "Nyx").
+    #[serde(default)]
+    pub default_star_system: String,
+    /// Include illegal commodities / drugs in trade routes by default.
+    #[serde(default)]
+    pub include_illegal: bool,
+    /// Avoid planetary ground outposts (prefer cities & space stations with hangars).
+    #[serde(default)]
+    pub avoid_outposts: bool,
+    /// Optional default trading budget in aUEC (0 = unlimited).
+    #[serde(default)]
+    pub default_budget_auec: u64,
+}
+
 /// Sanitized copy sent to GUI clients (never leaks raw API keys over IPC; reports key status).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafeConfig {
@@ -150,9 +180,13 @@ pub struct SafeConfig {
     pub openai_stt_model: String,
     pub has_openai_api_key: bool,
     pub has_google_tts_api_key: bool,
+    #[serde(default)]
+    pub has_uex_api_key: bool,
     pub tts: TtsConfig,
     pub ipc: IpcConfig,
     pub controls: ControlsConfig,
+    #[serde(default)]
+    pub uex: UexConfig,
     pub resolved_game_log: String,
     pub resolved_socket_path: String,
 }
@@ -242,6 +276,31 @@ fn default_controls_backend() -> String {
 }
 fn default_test_delay_ms() -> u64 {
     2000
+}
+pub fn default_uex_base_url() -> String {
+    "https://api.uexcorp.space/2.0".to_string()
+}
+fn default_uex_price_ttl_mins() -> u64 {
+    30
+}
+fn default_uex_catalog_ttl_hours() -> u64 {
+    24
+}
+
+impl Default for UexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: default_uex_base_url(),
+            api_key: String::new(),
+            price_cache_ttl_mins: default_uex_price_ttl_mins(),
+            catalog_cache_ttl_hours: default_uex_catalog_ttl_hours(),
+            default_star_system: String::new(),
+            include_illegal: false,
+            avoid_outposts: false,
+            default_budget_auec: 0,
+        }
+    }
 }
 
 impl Default for ControlsConfig {
@@ -366,6 +425,7 @@ impl Default for AppConfig {
             tts: TtsConfig::default(),
             ipc: IpcConfig::default(),
             controls: ControlsConfig::default(),
+            uex: UexConfig::default(),
         }
     }
 }
@@ -494,6 +554,14 @@ impl AppConfig {
         {
             cfg.tts.google_api_key = key;
         }
+        if cfg.uex.api_key.trim().is_empty()
+            && let Some(key) = env_or_dotenv("UEX_API_KEY").or_else(|| env_or_dotenv("UEX_API_TOKEN"))
+        {
+            cfg.uex.api_key = key;
+        }
+        if let Some(url) = env_or_dotenv("CORA_UEX_BASE_URL") {
+            cfg.uex.base_url = url;
+        }
         if let Some(prov) = env_or_dotenv("CORA_LLM_PROVIDER") {
             cfg.llm.provider = prov.to_lowercase();
         }
@@ -530,6 +598,14 @@ impl AppConfig {
         cfg.tts.volume = cfg.tts.volume.clamp(0.0, 2.0);
         cfg.controls.backend = crate::input::normalize_backend_pref(&cfg.controls.backend);
         cfg.controls.test_delay_ms = cfg.controls.test_delay_ms.clamp(0, 10_000);
+        if cfg.uex.base_url.trim().is_empty() {
+            cfg.uex.base_url = default_uex_base_url();
+        } else {
+            cfg.uex.base_url = cfg.uex.base_url.trim().trim_end_matches('/').to_string();
+        }
+        cfg.uex.price_cache_ttl_mins = cfg.uex.price_cache_ttl_mins.clamp(5, 1440);
+        cfg.uex.catalog_cache_ttl_hours = cfg.uex.catalog_cache_ttl_hours.clamp(1, 168);
+        cfg.uex.default_star_system = cfg.uex.default_star_system.trim().to_string();
         if cfg.gemini.models.is_empty() {
             cfg.gemini.models = default_models();
         }
@@ -568,6 +644,11 @@ impl AppConfig {
         // Privacy invariant: NEVER leak raw Google Cloud TTS API key over IPC!
         safe_tts.google_api_key.clear();
 
+        let mut safe_uex = self.uex.clone();
+        let has_uex_api_key = !safe_uex.api_key.trim().is_empty();
+        // Privacy invariant: NEVER leak raw UEX Bearer token over IPC!
+        safe_uex.api_key.clear();
+
         SafeConfig {
             pilot: self.pilot.clone(),
             copilot: self.copilot.clone(),
@@ -580,9 +661,11 @@ impl AppConfig {
             has_openai_api_key: !self.openai.api_key.trim().is_empty()
                 || self.openai.is_local_endpoint(),
             has_google_tts_api_key,
+            has_uex_api_key,
             tts: safe_tts,
             ipc: self.ipc.clone(),
             controls: self.controls.clone(),
+            uex: safe_uex,
             resolved_game_log: self.resolved_game_log().display().to_string(),
             resolved_socket_path: self.resolved_socket_path(socket_override).display().to_string(),
         }
@@ -598,12 +681,18 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("cora_cfg_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(".env"), "GEMINI_API_KEY=test-key-123\n").unwrap();
+        std::fs::write(
+            tmp.join(".env"),
+            "GEMINI_API_KEY=test-key-123\nUEX_API_KEY=uex-secret-token\n",
+        )
+        .unwrap();
 
         let mut cfg = AppConfig::default();
         cfg.pilot.name = "Tester".into();
         cfg.copilot.name = "Cora".into();
         cfg.tts.voice = "anna".into();
+        cfg.uex.price_cache_ttl_mins = 45;
+        cfg.uex.include_illegal = true;
         cfg.save_to_dir(&tmp).unwrap();
 
         let loaded = AppConfig::load_from_dir(&tmp).unwrap();
@@ -611,8 +700,13 @@ mod tests {
         assert_eq!(loaded.copilot.name, "Cora");
         assert_eq!(loaded.tts.voice, "anna");
         assert_eq!(loaded.gemini.api_key, "test-key-123");
+        assert_eq!(loaded.uex.api_key, "uex-secret-token");
+        assert_eq!(loaded.uex.price_cache_ttl_mins, 45);
+        assert!(loaded.uex.include_illegal);
         let safe = loaded.to_safe(None);
         assert!(safe.has_api_key);
+        assert!(safe.has_uex_api_key);
+        assert!(safe.uex.api_key.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
